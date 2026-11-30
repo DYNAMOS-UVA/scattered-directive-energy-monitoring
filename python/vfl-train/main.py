@@ -225,6 +225,9 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
             elif request.type == "vflShutdownRequest":
                 logger.info(
                     "Received vflShutdownRequest, shutting down service.")
+                # Forward so the chain replies instead of the agent waiting for its timeout
+                ms_config.next_client.ms_comm.send_data(
+                    msComm, msComm.data, {})
                 signal_continuation(stop_event, stop_microservice_condition)
 
             elif request.type == "vflPingRequest":

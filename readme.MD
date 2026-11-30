@@ -73,6 +73,14 @@ Set `DYNAMOS_IMAGE_TAG` before installation to use a different tag throughout.
 Job-specific `<MICROSERVICE_NAME>_TAG` environment variables take precedence
 over `DYNAMOS_IMAGE_TAG` in the agent.
 
+All charts and the jobs created by agents use `imagePullPolicy: IfNotPresent`,
+so a node keeps its cached copy of a tag. After pushing a new image under an
+existing tag, remove the old image from the nodes (or use a new tag) before
+restarting. The installation scripts end by running
+`configuration/prepull-images.sh`, which pulls the job images (`vfl-train-model`,
+`vfl-train` and `sidecar`) into the local Docker daemon so the first request
+does not wait for downloads. Override the list with `PREPULL_IMAGES`.
+
 Python image builds, such as `cd python && make vfl`, build and push both
 `latest` and the current Git branch tag by default. Set `PUSH=0` to build
 without pushing, or `BUILD_BOTH=0` to build and push only `latest`.

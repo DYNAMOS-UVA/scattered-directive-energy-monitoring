@@ -52,3 +52,4 @@ server_state.pth
 # Temporary protobuf copies created in Python service build contexts
 /python/vfl-*/protofiles/
 /python/sql-query/protofiles/
+/results

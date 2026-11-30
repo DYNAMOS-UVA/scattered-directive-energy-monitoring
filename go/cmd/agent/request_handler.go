@@ -87,7 +87,8 @@ func requestHandler() http.HandlerFunc {
 		}
 
 		// Create a channel to receive the response
-		responseChan := make(chan dataResponse)
+		// Buffered so a late reply never blocks the message consumer after this handler timed out
+		responseChan := make(chan dataResponse, 1)
 
 		// Store the request information in the map
 		mutex.Lock()
@@ -119,6 +120,9 @@ func requestHandler() http.HandlerFunc {
 			return
 
 		case <-ctx.Done():
+			mutex.Lock()
+			delete(responseMap, correlationId)
+			mutex.Unlock()
 			http.Error(w, "Request timed out", http.StatusRequestTimeout)
 			return
 		}

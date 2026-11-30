@@ -119,6 +119,11 @@ sleep 1
 echo -e "\nInstalling api gateway...\n"
 helm upgrade -i -f ${api_gw_chart}/values.yaml api-gateway ${api_gw_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT} --set-string branchNameTag="${DYNAMOS_IMAGE_TAG}"
 
+{
+    cd ${DYNAMOS_ROOT}/configuration
+    bash ./prepull-images.sh
+}
+
 echo -e "\n=============== Finished setting up DYNAMOS (no monitoring) ===============\n"
 
 exit 0

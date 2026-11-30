@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jorrit05/DYNAMOS/pkg/api"
@@ -601,7 +602,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		user = &pb.User{}
 	}
 
-	var noPing bool = false
+	var noPing atomic.Bool
 
 	warmup := startPhase("warmup")
 	for auth, url := range authorizedProviders {
@@ -619,7 +620,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 				}
 
 				if i == 4 {
-					noPing = true
+					noPing.Store(true)
 				}
 			}
 
@@ -627,13 +628,12 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		}()
 	}
 
-	// note: this is likely misplaced, probably needs to be after the wait
-	if noPing {
-		logger.Sugar().Error("No ping from a client or the server. Something is wrong.")
-	}
-
 	wg.Wait()
 	warmup.finish()
+
+	if noPing.Load() {
+		logger.Sugar().Error("No ping from a client or the server. Something is wrong.")
+	}
 
 	logger.Sugar().Info("Running VFL for ", cycles, " rounds")
 	for round := range cycles {

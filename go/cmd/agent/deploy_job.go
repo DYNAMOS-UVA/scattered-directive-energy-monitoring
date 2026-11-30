@@ -318,5 +318,9 @@ func getMicroserviceTag(msName string) string {
 		return tag
 	}
 
+	if tag = os.Getenv("DYNAMOS_IMAGE_TAG"); tag != "" {
+		return tag
+	}
+
 	return "latest"
 }

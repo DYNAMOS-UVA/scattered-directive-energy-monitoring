@@ -27,14 +27,16 @@
 #         ports:
 #         - containerPort: 8080
 #         env:
+#         - name: DYNAMOS_IMAGE_TAG
+#           value: {{ .Values.branchNameTag | quote }}
 #         - name: SIDECAR_REPOSITORY_NAME
-#           value: apipilikas
+#           value: {{ .Values.dockerArtifactAccount }}
 #         - name: DYNAMOS_ENVIRONMENT
 #           value: fabric
 #         - name: DATA_STEWARD_NAME
 #           value: %WORKER%
 #         - name: MICROSERVICE_REPOSITORY_NAME
-#           value: apipilikas
+#           value: {{ .Values.dockerArtifactAccount }}
 #         - name: OC_AGENT_HOST
 #           value: {{ .Values.tracingEndpoint }}
 #       - name: sidecar

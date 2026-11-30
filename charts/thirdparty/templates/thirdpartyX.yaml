@@ -25,6 +25,12 @@
 #         ports:
 #         - containerPort: 8080
 #         env:
+#         - name: DYNAMOS_IMAGE_TAG
+#           value: {{ .Values.branchNameTag | quote }}
+#         - name: MICROSERVICE_REPOSITORY_NAME
+#           value: {{ .Values.dockerArtifactAccount }}
+#         - name: SIDECAR_REPOSITORY_NAME
+#           value: {{ .Values.dockerArtifactAccount }}
 #         - name: DATA_STEWARD_NAME
 #           value: %THIRDPARTY%
 #         - name: OC_AGENT_HOST

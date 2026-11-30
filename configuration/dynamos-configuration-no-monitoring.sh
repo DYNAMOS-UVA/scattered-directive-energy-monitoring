@@ -107,17 +107,17 @@ fi
 sleep 1
 
 echo -e "\nInstalling agents layer...\n"
-helm upgrade -i -f ${agents_chart}/values.yaml agents ${agents_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT}
+helm upgrade -i -f ${agents_chart}/values.yaml agents ${agents_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT} --set-string branchNameTag="${DYNAMOS_IMAGE_TAG}"
 
 sleep 1
 
 echo -e "\nInstalling thirdparty layer...\n"
-helm upgrade -i -f ${ttp_chart}/values.yaml surf ${ttp_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT}
+helm upgrade -i -f ${ttp_chart}/values.yaml surf ${ttp_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT} --set-string branchNameTag="${DYNAMOS_IMAGE_TAG}"
 
 sleep 1
 
 echo -e "\nInstalling api gateway...\n"
-helm upgrade -i -f ${api_gw_chart}/values.yaml api-gateway ${api_gw_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT}
+helm upgrade -i -f ${api_gw_chart}/values.yaml api-gateway ${api_gw_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT} --set-string branchNameTag="${DYNAMOS_IMAGE_TAG}"
 
 echo -e "\n=============== Finished setting up DYNAMOS (no monitoring) ===============\n"
 

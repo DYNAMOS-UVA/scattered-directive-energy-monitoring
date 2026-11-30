@@ -64,13 +64,26 @@ For a lightweight local demonstration without monitoring:
 bash ./configuration/dynamos-configuration-no-monitoring.sh local
 ```
 
-Both installation scripts use `ORCHESTRATOR_IMAGE_TAG` from `dynamos.conf`,
-defaulting to `latest`, for the orchestrator chart's `orchestrator`,
-`policy-enforcer`, and `sidecar` images. This keeps the orchestrator sidecar on
-the same version as every other component. The tag can be overridden through
-the environment before running an installer (for example
-`ORCHESTRATOR_IMAGE_TAG=baseline-eflint-2`), but then the orchestrator runs a
-different sidecar version from the rest of DYNAMOS.
+Both installation scripts default DYNAMOS images to `baseline-eflint-2` via
+`DYNAMOS_IMAGE_TAG` in `dynamos.conf`. This includes the agent, API gateway,
+orchestrator, policy enforcer and sidecars, as well as images for jobs created
+by the agent. Third-party infrastructure images retain their own tags.
+Set `DYNAMOS_IMAGE_TAG` before installation to use a different tag throughout.
+`ORCHESTRATOR_IMAGE_TAG` can still override the orchestrator release separately.
+Job-specific `<MICROSERVICE_NAME>_TAG` environment variables take precedence
+over `DYNAMOS_IMAGE_TAG` in the agent.
+
+**Before installing:** the Docker Hub `dynamos1` repository currently lacks
+the `baseline-eflint-2` tags for `agent`, `vfl-train`, and `vfl-train-model`.
+Build and publish those images from this branch first; the agent image must
+include the job-tag change. The optional `vfl-train-demo`,
+`vfl-train-model-demo`, and `sql-query` images also lack this tag. Verify
+additional job images before using them. Without the required tags, pods
+will fail to pull their images.
+
+The Go `make agent` target and Python `BUILD_BOTH=1 make vfl` target build
+branch-tagged images and push them, but also overwrite `latest`. Review their
+Makefiles and registry permissions before running them.
 
 To update only the orchestrator release in an existing local installation,
 run these commands from the repository root (the release is in `default`,

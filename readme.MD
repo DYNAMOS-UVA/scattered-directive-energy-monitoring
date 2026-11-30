@@ -73,31 +73,13 @@ Set `DYNAMOS_IMAGE_TAG` before installation to use a different tag throughout.
 Job-specific `<MICROSERVICE_NAME>_TAG` environment variables take precedence
 over `DYNAMOS_IMAGE_TAG` in the agent.
 
-**Before installing:** the Docker Hub `dynamos1` repository currently lacks
-the `baseline-eflint-2` tags for `agent`, `vfl-train`, and `vfl-train-model`.
-Build and publish those images from this branch first; the agent image must
-include the job-tag change. The optional `vfl-train-demo`,
-`vfl-train-model-demo`, and `sql-query` images also lack this tag. Verify
-additional job images before using them. Without the required tags, pods
-will fail to pull their images.
-
-The Go `make agent` target and Python `BUILD_BOTH=1 make vfl` target build
-branch-tagged images and push them, but also overwrite `latest`. Review their
-Makefiles and registry permissions before running them.
-
-To update only the orchestrator release in an existing local installation,
-run these commands from the repository root (the release is in `default`,
-while its workloads are in `orchestrator`):
-
-```bash
-source ./dynamos.conf
-helm upgrade orchestrator ./charts/orchestrator --namespace default --reuse-values \
-  --set-string "dockerArtifactAccount=${DOCKERHUB_ACCOUNT}" \
-  --set-string "branchNameTag=${ORCHESTRATOR_IMAGE_TAG}"
-kubectl -n orchestrator rollout status deployment/policy-enforcer --timeout=300s
-kubectl -n orchestrator rollout status deployment/orchestrator --timeout=300s
-kubectl -n orchestrator get pods
-```
+Python image builds, such as `cd python && make vfl`, build and push both
+`latest` and the current Git branch tag by default. Set `PUSH=0` to build
+without pushing, or `BUILD_BOTH=0` to build and push only `latest`.
+The build generates Python protobuf modules from `proto-files/` and copies them
+into service build contexts. These temporary copies are ignored by Git; files
+already tracked under `python/sql-query/protofiles` remain tracked. The
+generated modules in `python/dynamos-python-lib/protofiles` also remain tracked.
 
 ### Uninstall DYNAMOS
 

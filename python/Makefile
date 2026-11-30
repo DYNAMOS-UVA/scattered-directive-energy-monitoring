@@ -6,7 +6,7 @@ dockerhub_account := $(shell bash -c 'source ../dynamos.conf && echo $$DOCKERHUB
 PUSH ?= 1
 #  default is 1 (do push to dockerhub) (the mechanism is a bit problematic because it reads whitespaces, so be careful)
 
-BUILD_BOTH ?= 0
+BUILD_BOTH ?= 1
 
 .PHONY: proto $(targets) dynamos vfl vfl-demo
 
@@ -31,7 +31,7 @@ $(targets): proto
 	cp -r ./dynamos-python-lib/protofiles ./$@
 
 	# Build Docker container
-	@trap 'rm -f ./$@/Dockerfile; rm -rf ./$@/*.whl; rm -rf ./$@/protofiles' EXIT;  \
+	@set -e; trap 'rm -f ./$@/Dockerfile; rm -rf ./$@/*.whl; rm -rf ./$@/protofiles' EXIT;  \
 	WHEEL_NAME=$$(ls ./$@/*.whl); \
 	BASE=$$(basename $$WHEEL_NAME); \
 	if [ "$(BUILD_BOTH)" = "1" ]; then \

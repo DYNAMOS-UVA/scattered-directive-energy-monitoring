@@ -13,6 +13,7 @@ import (
 	"github.com/Jorrit05/DYNAMOS/pkg/lib"
 	pb "github.com/Jorrit05/DYNAMOS/pkg/proto"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 const revocationDeletesJobsEnv = "POLICY_REVOCATION_DELETE_JOBS"
@@ -119,6 +120,14 @@ func evaluateArchetypeInActiveJobs(jobNames []string, agreementName string, rela
 		err = json.Unmarshal(resp.Kvs[0].Value, currentRegisteredJob)
 		if err != nil {
 			logger.Sugar().Errorf("error unmarshalling jobinfo: %v", err)
+		}
+
+		if !jobQueueAlive(ctx, agreementName, currentRegisteredJob) {
+			logger.Sugar().Debugf("pruning finished job record %s (queue expired)", jobInfoKey)
+			if _, err := etcdClient.Delete(ctx, jobInfoKey); err != nil {
+				logger.Sugar().Warnf("error pruning job record %s: %v", jobInfoKey, err)
+			}
+			continue
 		}
 
 		policyUpdate := &pb.PolicyUpdate{
@@ -299,6 +308,44 @@ func processPolicyUpdate(ctx context.Context, agentsWithThisJob map[string]*pb.C
 		compositionRequest.DestinationQueue = ttp.RoutingKey
 
 		c.SendCompositionRequest(ctx, compositionRequest)
+	}
+}
+
+// jobQueueAlive reports whether a job record still belongs to a running job.
+// The agent keeps /agents/jobs/<steward>/queueInfo/<localJobName> under a lease
+// that expires once the job stops receiving requests. The agent is meant to
+// delete the job record then, but only while the process that created the job
+// is alive, so records from earlier runs accumulate. Each one costs a full
+// policy evaluation on every policy change, so such records are pruned here.
+// Records without a job or queue name, and lookup errors, count as alive.
+func jobQueueAlive(ctx context.Context, steward string, job *pb.CompositionRequest) bool {
+	if job.JobName == "" || job.LocalJobName == "" {
+		return true
+	}
+
+	queueKey := fmt.Sprintf("/agents/jobs/%s/queueInfo/%s", steward, job.LocalJobName)
+	resp, err := etcdClient.Get(ctx, queueKey)
+	if err != nil {
+		logger.Sugar().Warnf("could not check queue %s: %v", queueKey, err)
+		return true
+	}
+
+	return len(resp.Kvs) > 0
+}
+
+// forwardPolicyUpdateToGateway passes the enforcer's verdict on to the api-gateway,
+// so running jobs learn about policy changes without polling. It runs before
+// processPolicyUpdate, which can return without touching the job (same archetype,
+// or revocation without job deletion), and the gateway still has to see those verdicts.
+func forwardPolicyUpdateToGateway(ctx context.Context, policyUpdate *pb.PolicyUpdate) {
+	forwarded := proto.Clone(policyUpdate).(*pb.PolicyUpdate)
+	if forwarded.RequestMetadata == nil {
+		forwarded.RequestMetadata = &pb.RequestMetadata{}
+	}
+	forwarded.RequestMetadata.DestinationQueue = "api-gateway-in"
+
+	if _, err := c.SendPolicyUpdate(ctx, forwarded); err != nil {
+		logger.Sugar().Warnf("could not forward policy update to the api-gateway: %v", err)
 	}
 }
 

@@ -161,6 +161,14 @@ func requestHandler() http.HandlerFunc {
 
 func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[string]any, apiReqApproval api.RequestApproval, r *http.Request, requestID string) {
 	logger.Debug("Starting training process...")
+
+	// Subscribe before the approval is requested so no policy change is missed
+	var policyWatch *policyWatcher
+	if apiReqApproval.Type == "vflTrainModelRequest" {
+		policyWatch = registerPolicyWatcher(protoRequest.User.UserName)
+		defer unregisterPolicyWatcher(protoRequest.User.UserName, policyWatch)
+	}
+
 	// Requests may take up to 10 minutes now
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 90*time.Minute)
 	defer cancel()
@@ -211,7 +219,7 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 			}
 
 			ctxWithoutCancel := context.WithoutCancel(r.Context())
-			response = runVFLTraining(dataRequestInterface, msg.AuthorizedProviders, msg.JobId, ctxWithoutCancel, requestID, approvalDuration)
+			response = runVFLTraining(dataRequestInterface, msg.AuthorizedProviders, msg.JobId, ctxWithoutCancel, requestID, approvalDuration, policyWatch)
 
 		} else {
 			// Marshal the combined data back into JSON for forwarding
@@ -504,7 +512,7 @@ func reverifyVFLPolicy(ctx context.Context, user *pb.User, dataProviders []strin
 	return msg, nil
 }
 
-func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]string, jobId string, ctx context.Context, requestID string, approvalDuration time.Duration) []byte {
+func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]string, jobId string, ctx context.Context, requestID string, approvalDuration time.Duration, policyWatch *policyWatcher) []byte {
 	trainingStart := time.Now()
 	timingTotals := &runTimingTotals{}
 	clients := map[string]string{}
@@ -517,8 +525,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	var learning_rate float64 = 0.05
 	var policy_removal int64 = -1
 	var policy_reintroduction int64 = -1
-	// Rounds between mid-run policy checks; 0 disables them (only the initial check runs).
-	var policyCheckInterval int64 = 1
+	// Policy changes reach the job as events from the orchestrator. A value above 0
+	// additionally re-runs the full policy check every that many rounds as a fallback.
+	var policyCheckInterval int64 = 0
 	var dataProviders []string = []string{}
 
 	var trainingBacktrack int64 = 0 // Default value
@@ -694,8 +703,25 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			}
 		}
 
-		// The initial approval already covered round 0, so checks run after every
-		// policyCheckInterval completed rounds.
+		// The initial approval already covered round 0. Verdicts forwarded by the
+		// orchestrator since the previous round are applied before this one starts.
+		if policyWatch != nil {
+			if revoked, ok := policyWatch.takeRevoked(); ok {
+				logger.Sugar().Infof("- Applying policy update before round %d", round)
+
+				if stopReason := applyPolicyVerdict(revoked, authorizedProviders, clients); stopReason != "" {
+					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
+					logger.Sugar().Infof("   Stopping training before round %d: %s", round, stopReason)
+					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
+					metadata["stop_reason"] = stopReason
+					metadata["stopped_before_round"] = round
+					trainingFailed = true
+					break
+				}
+			}
+		}
+
+		// Optional fallback: re-run the full check every policyCheckInterval completed rounds.
 		if policyCheckInterval > 0 && round > 0 && round%policyCheckInterval == 0 {
 			logger.Sugar().Infof("- Policy check before round %d (every %d rounds)", round, policyCheckInterval)
 
@@ -826,6 +852,12 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		"bytes_received":           timingTotals.bytesRecv,
 		"shutdown":                 shutdown.summary(),
 		"total_ms":                 toMs(approvalDuration + time.Since(trainingStart)),
+	}
+	if policyWatch != nil {
+		events, applied, maxLag := policyWatch.stats()
+		runSummary["policy_events"] = events
+		runSummary["policy_updates_applied"] = applied
+		runSummary["policy_event_lag_ms"] = toMs(maxLag)
 	}
 	timingTotals.timing.report(runSummary)
 	metadata["timing"] = runSummary

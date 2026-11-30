@@ -11,6 +11,7 @@ import (
 // This function handles incoming messages from the sidecar
 // We currently expect the following messages:
 // - requestApprovalResponse: a response to a requestApproval from the orchestrator
+// - policyUpdate: the enforcer's verdict after a policy change, forwarded by the orchestrator
 func handleIncomingMessages(ctx context.Context, grpcMsg *pb.SideCarMessage) error {
 	// logger.Debug("start api gateway handleIncomingMessages")
 	ctx, span, err := lib.StartRemoteParentSpan(ctx, serviceName+"/func: handleIncomingMessages", grpcMsg.Traces)
@@ -36,6 +37,14 @@ func handleIncomingMessages(ctx context.Context, grpcMsg *pb.SideCarMessage) err
 			logger.Sugar().Error("No sessions found for this requestApprovalResponse flow: ", requestApprovalResponse, ", ", requestApprovalMap[requestApprovalResponse.User.Id])
 		}
 		requestApprovalMutex.Unlock()
+	case "policyUpdate":
+		// The orchestrator forwards the enforcer's verdict after a policy change
+		policyUpdate := &pb.PolicyUpdate{}
+		if err := grpcMsg.Body.UnmarshalTo(policyUpdate); err != nil {
+			logger.Sugar().Errorf("Failed to unmarshal policyUpdate: %v", err)
+			return err
+		}
+		dispatchPolicyUpdate(policyUpdate)
 	default:
 		logger.Sugar().Errorf("Unknown message type: %s", grpcMsg.Type)
 		return fmt.Errorf("unknown message type: %s", grpcMsg.Type)

@@ -42,6 +42,7 @@ func handleIncomingMessages(ctx context.Context, grpcMsg *pb.SideCarMessage) err
 		if err := grpcMsg.Body.UnmarshalTo(policyUpdate); err != nil {
 			logger.Sugar().Fatalf("Failed to unmarshal message: %v", err)
 		}
+		forwardPolicyUpdateToGateway(ctx, policyUpdate)
 		policyUpdateMutex.Lock()
 		// Look up the corresponding channel in the request map
 		jobCompositionRequest, ok := policyUpdateMap[policyUpdate.RequestMetadata.CorrelationId]

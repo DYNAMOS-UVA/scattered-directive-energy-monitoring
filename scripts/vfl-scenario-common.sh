@@ -16,7 +16,10 @@ API_PORT="${API_PORT:-8080}"
 ORCH_PORT="${ORCH_PORT:-18082}"
 PE_PORT="${PE_PORT:-18083}"
 CYCLES="${CYCLES:-5}"
-POLICY_CHECK_INTERVAL="${POLICY_CHECK_INTERVAL:-1}"
+POLICY_CHECK_INTERVAL="${POLICY_CHECK_INTERVAL:-0}"
+# With events only (interval 0) a policy change is acted on after the enforcer's
+# verdict arrives, not after a number of rounds. This is the time allowed for that.
+EVENT_LAG_SECONDS="${EVENT_LAG_SECONDS:-30}"
 TRAINING_BACKTRACK="${TRAINING_BACKTRACK:-0}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-5}"
 MAX_POLLS="${MAX_POLLS:-120}"
@@ -308,5 +311,17 @@ elif field == "first_run_length":
         n += 1
     print(n)
 elif field == "stop_reason":
-    print((d.get("metadata") or {}).get("stop_reason", ""))' "$FINAL_STATUS_FILE" "$1"
+    print((d.get("metadata") or {}).get("stop_reason", ""))
+elif field in ("last_round_epoch", "first_shrunk_epoch"):
+    # Epoch seconds (UTC) of the last round, or of the first round that trained
+    # with fewer clients than round 0.
+    from datetime import datetime, timezone
+    def epoch(r):
+        return int(datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    if field == "last_round_epoch":
+        print(epoch(results[-1]) if results else "")
+    else:
+        first = results[0].get("clients") if results else None
+        shrunk = [r for r in results if r.get("clients") is not None and first is not None and r.get("clients") < first]
+        print(epoch(shrunk[0]) if shrunk else "")' "$FINAL_STATUS_FILE" "$1"
 }

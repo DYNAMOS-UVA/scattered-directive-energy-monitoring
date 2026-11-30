@@ -367,7 +367,7 @@ The expected verdict lists `clientthree` as invalid while `clientone`, `clienttw
 ### Effect on VFL execution
 
 - For a **new** VFL request, the changed agreement is evaluated at admission.
-- For an **active** VFL request, the change is observed at its next scheduled policy check. With `policy_check_interval: 1`, this is before the next round after the current completed round.
+- For an **active** VFL request, the change is applied before the next round starts: the orchestrator forwards the policy enforcer's new verdict to the api-gateway as soon as the update is processed. Direct edits to etcd do not trigger this; use the `PUT /policyEnforcer/{steward}` endpoint. Setting `policy_check_interval` above 0 adds a periodic full re-check as a fallback.
 - Excluding `clientthree` leaves the server plus two clients, so the VFL operation may continue, as in S6.
 
 ### Restore Client 3

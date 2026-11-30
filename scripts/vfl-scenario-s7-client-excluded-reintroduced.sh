@@ -13,11 +13,11 @@
 # Usage:  bash scripts/vfl-scenario-s7-client-excluded-reintroduced.sh
 #         TRAINING_BACKTRACK=1 bash scripts/vfl-scenario-s7-client-excluded-reintroduced.sh
 # Env:    DROPPED_CLIENT (default clientthree), REVOKE_AFTER_ROUNDS (default 3),
-#         TWO_CLIENT_ROUNDS (default 3), POLICY_CHECK_INTERVAL (default 1),
-#         CYCLES (default 15), TRAINING_BACKTRACK (default 0), REQUESTOR,
-#         API_PORT, ORCH_PORT, PE_PORT
+#         TWO_CLIENT_ROUNDS (default 3), POLICY_CHECK_INTERVAL (default 0 =
+#         events only), CYCLES (default 30), TRAINING_BACKTRACK (default 0),
+#         REQUESTOR, API_PORT, ORCH_PORT, PE_PORT
 
-CYCLES="${CYCLES:-15}"
+CYCLES="${CYCLES:-30}"
 # Rounds can be short; poll often so policy changes land near the target rounds.
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-1}"
 MAX_POLLS="${MAX_POLLS:-900}"
@@ -33,10 +33,11 @@ case "$DROPPED_CLIENT" in
     clientone|clienttwo|clientthree) ;;
     *) fail "DROPPED_CLIENT must be clientone, clienttwo or clientthree" ;;
 esac
-[ "$POLICY_CHECK_INTERVAL" -ge 1 ] || fail "POLICY_CHECK_INTERVAL must be >= 1: with 0 there are no mid-run checks"
-# Each policy change can take up to POLICY_CHECK_INTERVAL rounds to act on.
-[ $(( REVOKE_AFTER_ROUNDS + TWO_CLIENT_ROUNDS + 2 * POLICY_CHECK_INTERVAL )) -lt "$CYCLES" ] \
-    || fail "CYCLES too small: need more than REVOKE_AFTER_ROUNDS + TWO_CLIENT_ROUNDS + 2*POLICY_CHECK_INTERVAL"
+if [ "$POLICY_CHECK_INTERVAL" -ge 1 ]; then
+    # Each policy change can take up to POLICY_CHECK_INTERVAL rounds to act on.
+    [ $(( REVOKE_AFTER_ROUNDS + TWO_CLIENT_ROUNDS + 2 * POLICY_CHECK_INTERVAL )) -lt "$CYCLES" ] \
+        || fail "CYCLES too small: need more than REVOKE_AFTER_ROUNDS + TWO_CLIENT_ROUNDS + 2*POLICY_CHECK_INTERVAL"
+fi
 
 setup
 show_policy_verdict

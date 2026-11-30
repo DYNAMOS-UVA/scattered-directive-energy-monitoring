@@ -27,11 +27,21 @@ model, in `agreements.json` and in the example request scripts.
 | # | When | Purpose |
 |---|---|---|
 | **C1** | Before the job is composed | Is the VFL request admissible at all? |
-| **C2** | After every `policy_check_interval` completed rounds | Is continuing still permitted, and with which clients? |
+| **C2** | When a policy change is processed (event), optionally also after every `policy_check_interval` completed rounds | Is continuing still permitted, and with which clients? |
 
-### Periodic check interval (C2)
+### Event-driven updates and the periodic fallback (C2)
 
-Set per request in `data_request.data`, next to `cycles`:
+A policy change made through the orchestrator (`PUT /policyEnforcer/{steward}`
+or shared rules) makes the enforcer re-evaluate every running job, and the
+orchestrator forwards each verdict to the api-gateway. The gateway applies the
+latest verdict at the next round boundary: a revoked client is dropped, a
+reintroduced one rejoins, and a revoked server or no remaining clients stops the
+run. Nothing re-runs inside the training loop. Changes written directly to etcd
+are not seen as events. The run's `metadata.timing` reports `policy_events`,
+`policy_updates_applied` and `policy_event_lag_ms`.
+
+`policy_check_interval` is an optional full re-check on top of the events,
+set per request in `data_request.data`, next to `cycles`:
 
 ```json
 "data": { "cycles": 10, "policy_check_interval": 3, ... }
@@ -39,16 +49,16 @@ Set per request in `data_request.data`, next to `cycles`:
 
 | Value | Behaviour |
 |---|---|
-| `1` (default) | check before every round from round 1 on |
-| `N` | check before rounds `N, 2N, 3N, ...` — i.e. after every N completed rounds |
-| `0` | no mid-run checks; only C1 |
+| `0` (default) | events only; no periodic re-check |
+| `1` | also re-check before every round from round 1 on |
+| `N` | also re-check before rounds `N, 2N, 3N, ...` — i.e. after every N completed rounds |
 
 Round 0 is never re-checked, since C1 just ran. The interval is recorded in the
 run's `metadata.policy_check_interval`, so experiment results show which
-setting produced them. A policy change therefore takes effect at most
+setting produced them. With a periodic fallback, a change takes effect at most
 `policy_check_interval` rounds after it lands.
 
-**Why checks are expensive.** A C2 check re-runs the full approval path:
+**Why periodic checks are expensive.** A re-check re-runs the full approval path:
 api-gateway → policy enforcer → orchestrator `handleRequestApproval`, which
 composes the job again — a new job name plus a composition request to every
 agent — on each check. The interval divides that cost. A lighter check that
@@ -116,17 +126,19 @@ this).
 **Policy:** starts as S1. After a few completed rounds the requestor's relation
 at `server` is revoked (via `PUT /api/v1/policyEnforcer/server`).
 
-**Expected:** the next scheduled C2 check fails the "server mandatory" rule and
-the **whole run stops** — status `failed`, `metadata.stop_reason` set, and at
-most `policy_check_interval` further rounds after the revocation.
+**Expected:** the policy change reaches the gateway as an event (or, with the
+optional periodic check, the next scheduled C2 check), which fails the "server
+mandatory" rule, and the **whole run stops** — status `failed`,
+`metadata.stop_reason` set. The script checks this within `EVENT_LAG_SECONDS`
+(or `policy_check_interval` rounds when the periodic check is on).
 
 ### S6 — Client permission revoked mid-run (exclusion)
 
 **Policy:** starts as S1. After a few completed rounds the requestor's relation
 at **one client** is revoked.
 
-**Expected:** the run is **not** stopped. From the next scheduled C2 check on it
-continues with two clients: the api-gateway drops the client, and the server
+**Expected:** the run is **not** stopped. Once the policy change is applied (event, or
+the optional C2 check) it continues with two clients: the api-gateway drops the client, and the server
 model detects the smaller input and shrinks to `2 × intermediate_neurons`. All
 rounds complete; clients per round go `3 → 2`.
 
@@ -283,12 +295,15 @@ Each script revokes the requestor through
 policy enforcer's verdict, runs a `vflTrainModelRequest`, checks the outcome
 (S1: `done` with 3 clients; S2: `failed` with 0 rounds; S3/S4: `done` with 2/1
 clients every round; S5: `failed` with a `stop_reason`, within
-`policy_check_interval` rounds of the revocation; S6: `done` with clients
+`EVENT_LAG_SECONDS` (or `policy_check_interval` rounds with the periodic check)
+of the revocation; S6: `done` with clients
 `3 → 2`; S7: `done` with clients `3 → 2 → 3`) and
 **always restores the original policy on exit**. The repo's `.eflint` files are
 never modified — only the live copy in etcd. Shared logic lives in
-`scripts/vfl-scenario-common.sh`. `CYCLES` defaults to 5 (10 for S5/S6, 15 for
-S7), `POLICY_CHECK_INTERVAL` to 1 and `TRAINING_BACKTRACK` to 0.
+`scripts/vfl-scenario-common.sh`. `CYCLES` defaults to 5 (20 for S5/S6, 30 for
+S7, since event-only runs need enough rounds to outlast the enforcer's
+re-evaluation), `POLICY_CHECK_INTERVAL` to 0 (events only) and
+`TRAINING_BACKTRACK` to 0.
 
 If a script is killed without running its exit handler (e.g. `kill -9`), etcd
 keeps the revoked policy; restore it with `GET /api/v1/updateEtc`.

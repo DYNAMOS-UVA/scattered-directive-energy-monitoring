@@ -49,3 +49,6 @@ server_state.pth
 /configuration/eflint-models/backup-2026-09-29
 /experiments
 /temp
+# Temporary protobuf copies created in Python service build contexts
+/python/vfl-*/protofiles/
+/python/sql-query/protofiles/

@@ -7,6 +7,10 @@ API_BASE_URL="${API_BASE_URL:-http://localhost:${API_PORT}/api/v1}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-5}"
 MAX_POLLS="${MAX_POLLS:-120}"
 CYCLES="${CYCLES:-10}"
+# Set DP_EPSILON to enable the vfl-dp differential-privacy stage (DP_DELTA and DP_CLIP_NORM are optional)
+DP_EPSILON="${DP_EPSILON:-}"
+DP_DELTA="${DP_DELTA:-}"
+DP_CLIP_NORM="${DP_CLIP_NORM:-}"
 
 PORT_FORWARD_PID=""
 
@@ -36,7 +40,20 @@ if ! is_api_port_open; then
     fi
 fi
 
-echo "Sending vflTrainModelRequest with cycles=${CYCLES}..."
+options_json=""
+dp_fields=""
+if [ -n "$DP_EPSILON" ]; then
+    options_json=", \"options\": {\"differential-privacy\": true}"
+    dp_fields=", \"dp_epsilon\": ${DP_EPSILON}"
+    if [ -n "$DP_DELTA" ]; then
+        dp_fields+=", \"dp_delta\": ${DP_DELTA}"
+    fi
+    if [ -n "$DP_CLIP_NORM" ]; then
+        dp_fields+=", \"dp_clip_norm\": ${DP_CLIP_NORM}"
+    fi
+fi
+
+echo "Sending vflTrainModelRequest with cycles=${CYCLES}${DP_EPSILON:+ and differential privacy (epsilon=${DP_EPSILON})}..."
 
 response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
     -H "Host: api-gateway.api-gateway.svc.cluster.local" \
@@ -57,9 +74,9 @@ response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
                 \"policy_reintroduction\": -1,
                 \"training_backtrack\": 0,
                 \"communication_frequency\": 15,
-                \"sample_batch_size\": 256
+                \"sample_batch_size\": 256${dp_fields}
             },
-            \"requestMetadata\": {}
+            \"requestMetadata\": {}${options_json}
         }
     }")
 

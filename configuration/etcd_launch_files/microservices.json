@@ -8,6 +8,12 @@
   {
     "name": "vfl-train",
     "label": "computeProvider",
+    "allowedOutputs": ["vfl-dp"],
+    "invalidArchetypes": []
+  },
+  {
+    "name": "vfl-dp",
+    "label": "computeProvider",
     "allowedOutputs": [],
     "invalidArchetypes": []
   },

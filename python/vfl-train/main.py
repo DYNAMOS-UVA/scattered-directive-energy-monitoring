@@ -264,7 +264,9 @@ def main():
         logger.debug("KeyboardInterrupt received, stopping server...")
         signal_continuation(stop_event, stop_microservice_condition)
 
-    if ms_config.next_client:
+    # Only the last service of the chain talks to the sidecar; with vfl-dp after
+    # this stage, next_client is vfl-dp, which has no RabbitMQ stop endpoint.
+    if ms_config.last_service and ms_config.next_client:
         ms_config.next_client.rabbit.stop()
 
     ms_config.stop(2)

@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -245,215 +243,6 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 
 }
 
-// runVFLTrainingRound runs one VFL round and returns the recorded phases
-// (client_forward, server_aggregate, client_update), including partial ones on error.
-// With dp set, a client response only counts if the vfl-dp stage noised it, and the
-// stage's per-client report is returned.
-func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, serverAuth string, serverUrl string, learning_rate float64, trainingBacktrack int64, dp *dpConfig) (float64, []*phaseRecorder, map[string]dpClientReport, error) {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	responses := map[string]string{}
-	dpReports := map[string]dpClientReport{}
-	var phases []*phaseRecorder
-
-	forward := startPhase("client_forward")
-	phases = append(phases, forward)
-	defer forward.finish()
-
-	// Fixed client order: embedding i and gradient i must belong to the same client,
-	// and each client must keep its column slot across rounds and resizes.
-	clientOrder := make([]string, 0, len(clients))
-	for auth := range clients {
-		clientOrder = append(clientOrder, auth)
-	}
-	sort.Strings(clientOrder)
-
-	for auth, url := range clients {
-
-		logger.Sugar().Info("Sending training request to client: ", auth, " at url: ", url)
-
-		wg.Add(1)
-		target := strings.ToLower(auth)
-
-		ips, err := net.LookupIP(url)
-		if err == nil && len(ips) != 0 {
-			url = ips[0].String()
-		}
-
-		endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", url, target)
-
-		dataRequest["type"] = "vflTrainRequest"
-		if dp != nil {
-			dataRequest["data"] = dp.requestData()
-		}
-
-		dataRequestJson, err := json.Marshal(dataRequest)
-		if err != nil {
-			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, nil, err
-		}
-
-		go func(tgt string) {
-			responseData, err := forward.send(tgt, endpoint, dataRequestJson)
-
-			if err != nil {
-				logger.Sugar().Errorf("Error sending data from client:", auth, "| Error: ", "%v", err)
-			} else {
-				responseJson := &pb.MicroserviceCommunication{}
-				err = json.Unmarshal([]byte(responseData), responseJson)
-
-				if err != nil {
-					logger.Sugar().Error("Unmarshalling response did not go well: ", err)
-				}
-
-				var report dpClientReport
-				dpApplied := true
-				if dp != nil {
-					report, err = parseDPReport(responseJson.Metadata)
-					if err != nil {
-						logger.Sugar().Errorf("Rejecting response from client %s, differential privacy not applied: %v", tgt, err)
-						dpApplied = false
-					}
-				}
-
-				dataJson := responseJson.Data.AsMap()
-				embeddings, ok := dataJson["embeddings"].(string)
-
-				if !ok {
-					logger.Sugar().Error("No embeddings found in the return data.")
-					embeddings = ""
-					// TODO: Handle disagreements?
-				}
-
-				logger.Sugar().Info("Received training response from client: ", auth, " at url: ", url)
-
-				if dpApplied {
-					mu.Lock()
-					responses[tgt] = embeddings
-					if dp != nil {
-						dpReports[tgt] = report
-					}
-					mu.Unlock()
-				}
-			}
-
-			wg.Done()
-		}(target)
-	}
-
-	wg.Wait()
-	forward.finish()
-
-	if len(responses) != len(clients) {
-		logger.Sugar().Errorf("Expected %d responses, but got %d", len(clients), len(responses))
-
-		return 0., phases, dpReports, fmt.Errorf("One or more clients failed to respond during training round")
-	}
-
-	aggregate := startPhase("server_aggregate")
-	phases = append(phases, aggregate)
-	defer aggregate.finish()
-
-	target := strings.ToLower(serverAuth)
-	logger.Sugar().Info("Sending training request to server: ", target, " at url: ", serverUrl)
-
-	endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", serverUrl, target)
-
-	dataRequest["type"] = "vflAggregateRequest"
-
-	// note: changed this to be dynamic based on the clients available
-	// dataRequest["data"] = map[string]any{
-	// 	"embeddings": []string{responses["clientone"], responses["clienttwo"], responses["clientthree"]},
-	// }
-	// Collect embeddings from all clients
-	embeddingList := []string{}
-	for _, approved_client := range clientOrder {
-		if emb, ok := responses[strings.ToLower(approved_client)]; ok {
-			embeddingList = append(embeddingList, emb)
-		}
-	}
-
-	// Prepare data for aggregation
-	dataRequest["type"] = "vflAggregateRequest"
-	dataRequest["data"] = map[string]any{
-		"embeddings":        embeddingList,
-		"trainingBacktrack": trainingBacktrack,
-	}
-
-	dataRequestJson, err := json.Marshal(dataRequest)
-	if err != nil {
-		logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-		return 0., phases, dpReports, err
-	}
-
-	responseData, error := aggregate.send(target, endpoint, dataRequestJson)
-	if error != nil {
-		logger.Sugar().Errorf("Error sending data to the server, %v", error)
-	}
-
-	serverResponse := &pb.MicroserviceCommunication{}
-	err = json.Unmarshal([]byte(responseData), serverResponse)
-
-	if err != nil {
-		logger.Sugar().Error("Unmarshalling response did not go well: ", err)
-	}
-
-	accuracy := serverResponse.Data.GetFields()["accuracy"].GetNumberValue()
-	gradientList := serverResponse.Data.GetFields()["gradients"].GetListValue().GetValues()
-
-	gradients := []string{}
-	for _, val := range gradientList {
-		gradients = append(gradients, val.GetStringValue())
-	}
-
-	aggregate.finish()
-
-	if len(gradients) != len(clientOrder) {
-		return accuracy, phases, dpReports, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
-	}
-
-	update := startPhase("client_update")
-	phases = append(phases, update)
-	defer update.finish()
-
-	for index, auth := range clientOrder {
-		url := clients[auth]
-		wg.Add(1)
-		target := strings.ToLower(auth)
-		endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", url, target)
-
-		dataRequest["type"] = "vflGradientDescentRequest"
-		dataRequest["data"] = map[string]any{
-			"gradients":     gradients[index],
-			"learning_rate": learning_rate,
-		}
-
-		logger.Sugar().Info("Sending gradient descent request to client: ", auth, " at url: ", url)
-
-		dataRequestJson, err := json.Marshal(dataRequest)
-		if err != nil {
-			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, dpReports, err
-		}
-
-		go func() {
-			response, err := update.send(target, endpoint, dataRequestJson)
-			if err != nil {
-				logger.Sugar().Error("Error sending data from client:", auth, " | Error: ", err, ", received: ", response)
-			}
-
-			logger.Sugar().Info("Received gradient descent response from client: ", auth, " at url: ", url)
-
-			wg.Done()
-		}()
-	}
-
-	wg.Wait()
-	update.finish()
-
-	return accuracy, phases, dpReports, nil
-}
-
 // vflPolicyAdmits applies the VFL admission rule to the providers the policy
 // enforcer authorised: the server is mandatory and at least one client must
 // remain. Returns a reason when the request is not admissible.
@@ -687,8 +476,12 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		trainingFailed = true
 	}
 
-	logger.Sugar().Info("Running VFL for ", cycles, " rounds")
-	for round := range cycles {
+	// Stage 2 selects the method from the request. Until then, every request runs baseline.
+	method := vflMethods[defaultVFLMethod]
+	totalRounds := method.rounds(cycles)
+
+	logger.Sugar().Info("Running VFL (", method.name(), ") for ", totalRounds, " rounds")
+	for round := range totalRounds {
 		if trainingFailed {
 			break
 		}
@@ -701,7 +494,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		metadata_accuracy := -1.0 // default value in case of error
 
 		// TODO: Implement policy change request
-		if policy_removal == round {
+		if isPolicyEventRound(method, policy_removal, round) {
 			logger.Sugar().Info("Sending in the policy change request, removing client 3 from the agreement.")
 			logger.Sugar().Info("TODO: Policy change request not yet implemented.")
 
@@ -726,7 +519,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		}
 
 		// TODO: Implement policy change request
-		if policy_reintroduction == round {
+		if isPolicyEventRound(method, policy_reintroduction, round) {
 			logger.Sugar().Info("Sending in the policy change request, reintroducing client 3 to the agreement.")
 			logger.Sugar().Info("TODO: Policy change request not yet implemented. (values are hardcoded)")
 
@@ -829,7 +622,16 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		numClients = len(clients)
 
 		logger.Sugar().Info("- Sending training request")
-		accuracy, phases, dpReports, err := runVFLTrainingRound(dataRequest, clients, serverAuth, serverUrl, learning_rate, trainingBacktrack, dp)
+		roundResult, err := method.runRound(vflRound{
+			dataRequest:       dataRequest,
+			clients:           clients,
+			serverAuth:        serverAuth,
+			serverUrl:         serverUrl,
+			learningRate:      learning_rate,
+			trainingBacktrack: trainingBacktrack,
+			dp:                dp,
+		})
+		accuracy, phases, dpReports := roundResult.accuracy, roundResult.phases, roundResult.dpReports
 		roundDuration := time.Since(roundStart)
 		logger.Sugar().Info("- Intermediate accuracy achieved: ", accuracy, " for round ", round)
 		finalAccuracy = accuracy

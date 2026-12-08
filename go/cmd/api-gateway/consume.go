@@ -27,14 +27,20 @@ func handleIncomingMessages(ctx context.Context, grpcMsg *pb.SideCarMessage) err
 		if err := grpcMsg.Body.UnmarshalTo(requestApprovalResponse); err != nil {
 			logger.Sugar().Fatalf("Failed to unmarshal message: %v", err)
 		}
+		// A response without a user cannot be matched to a waiting request.
+		if requestApprovalResponse.GetUser() == nil {
+			logger.Sugar().Errorf("Ignoring requestApprovalResponse without a user: %v", requestApprovalResponse)
+			return nil
+		}
+		userId := requestApprovalResponse.User.Id
 		requestApprovalMutex.Lock()
 		// Look up the corresponding channel in the request map
-		approvalRequest, ok := requestApprovalMap[requestApprovalResponse.User.Id]
+		approvalRequest, ok := requestApprovalMap[userId]
 		if ok {
 			approvalRequest <- validation{response: requestApprovalResponse, localContext: ctx}
-			delete(requestApprovalMap, requestApprovalResponse.User.Id)
+			delete(requestApprovalMap, userId)
 		} else {
-			logger.Sugar().Error("No sessions found for this requestApprovalResponse flow: ", requestApprovalResponse, ", ", requestApprovalMap[requestApprovalResponse.User.Id])
+			logger.Sugar().Error("No sessions found for this requestApprovalResponse flow: ", requestApprovalResponse)
 		}
 		requestApprovalMutex.Unlock()
 	case "policyUpdate":

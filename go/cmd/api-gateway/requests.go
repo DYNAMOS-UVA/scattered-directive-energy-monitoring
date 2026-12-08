@@ -452,6 +452,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		user = &pb.User{}
 	}
 
+	stewardPolicy := startPolicyChange(policyChangeSteward, user.UserName)
+	defer stewardPolicy.finish()
+
 	var noPing atomic.Bool
 	var dpStageMissing atomic.Bool
 
@@ -511,54 +514,15 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		numClients := -1          // default value in case of error
 		metadata_accuracy := -1.0 // default value in case of error
 
-		// TODO: Implement policy change request
+		// A removal or reintroduction round changes the steward's agreement for
+		// real, in the background. The verdict comes back as a policyUpdate event,
+		// which the watcher below applies at a later round boundary.
 		if isPolicyEventRound(method, policy_removal, round) {
-			logger.Sugar().Info("Sending in the policy change request, removing client 3 from the agreement.")
-			logger.Sugar().Info("TODO: Policy change request not yet implemented.")
-
-			policyUpdate := &pb.RequestApproval{
-				Type:             "policyRemoval",
-				User:             user,
-				DestinationQueue: "policyEnforcer-in",
-			}
-
-			// Create a channel to receive the response
-			responseChan := make(chan validation)
-
-			requestApprovalMutex.Lock()
-			requestApprovalMap[policyUpdate.User.Id] = responseChan
-			requestApprovalMutex.Unlock()
-
-			logger.Sugar().Info("- Sending policy removal request")
-			_, err = c.SendRequestApproval(ctx, policyUpdate)
-			if err != nil {
-				logger.Sugar().Warnf("error in sending/receiving policy removal: %v", err)
-			}
+			stewardPolicy.requestRemoval()
 		}
 
-		// TODO: Implement policy change request
 		if isPolicyEventRound(method, policy_reintroduction, round) {
-			logger.Sugar().Info("Sending in the policy change request, reintroducing client 3 to the agreement.")
-			logger.Sugar().Info("TODO: Policy change request not yet implemented. (values are hardcoded)")
-
-			policyUpdate := &pb.RequestApproval{
-				Type:             "policyReintroduction",
-				User:             user,
-				DestinationQueue: "policyEnforcer-in",
-			}
-
-			// Create a channel to receive the response
-			responseChan := make(chan validation)
-
-			requestApprovalMutex.Lock()
-			requestApprovalMap[policyUpdate.User.Id] = responseChan
-			requestApprovalMutex.Unlock()
-
-			logger.Sugar().Info("- Sending policy reintroduction request")
-			_, err = c.SendRequestApproval(ctx, policyUpdate)
-			if err != nil {
-				logger.Sugar().Warnf("error in sending/receiving policy reintroduction: %v", err)
-			}
+			stewardPolicy.requestRestore()
 		}
 
 		// The initial approval already covered round 0. Verdicts forwarded by the

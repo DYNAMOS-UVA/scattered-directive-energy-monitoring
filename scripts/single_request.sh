@@ -72,8 +72,8 @@ response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
                 \"vfl_method\": \"${VFL_METHOD}\",
                 \"learning_rate\": 0.1,
                 \"cycles\": ${CYCLES},
-                \"policy_removal\": -1,
-                \"policy_reintroduction\": -1,
+                \"policy_removal\": ${POLICY_REMOVAL:--1},
+                \"policy_reintroduction\": ${POLICY_REINTRODUCTION:--1},
                 \"training_backtrack\": 0,
                 \"communication_frequency\": 15,
                 \"sample_batch_size\": 256${dp_fields}

@@ -37,7 +37,7 @@ The `type` field of the data request selects the handler.
   current model on the batch, then backpropagate the same (stale) gradients.
 - Server `aggregate_fit`: computes gradients for the embeddings. It does NOT
   do an optimizer step and does NOT return accuracy.
-- Server `vflLocalUpdateRequest`: loops `range(Q - 1)`. Each step does one
+- Server `vflLocalUpdateRequest`: runs local steps. Each step does one
   optimizer step and records accuracy on the batch (output before the step).
 - Result per round: `accuracy` (last of `accuracies`), `accuracies[]`,
   `local_steps`.
@@ -46,7 +46,8 @@ The `type` field of the data request selects the handler.
 
 1. Client data scaling: baseline uses `fit_transform` on all rows. FedBCD fits
    the scaler on all rows and transforms the batch. With all rows selected the
-   result is the same.
+   result is the same. A request without `sample_batch_indexes` must use all
+   rows.
 2. Client gradient step: baseline uses the cached embedding. FedBCD computes it
    again. With Q = 1 the result is the same (the model did not change).
 3. Server aggregate: baseline steps the optimizer and returns accuracy. FedBCD
@@ -58,10 +59,3 @@ The `type` field of the data request selects the handler.
    orchestrator calls. This branch uses the event-driven `policyWatcher`.
    Keep the event-driven version for both methods.
 
-## Possible bugs in `fed-bcd` (to confirm)
-
-- Server local update loops `Q - 1` times while clients do `Q` steps. With
-  Q = 1 the server never updates and returns no accuracies, so the gateway
-  fails the round ("server local update returned no accuracies").
-- Client `vflTrainRequest` without `sample_batch_indexes` leaves the labels
-  unset. The merged client must use all rows in that case.

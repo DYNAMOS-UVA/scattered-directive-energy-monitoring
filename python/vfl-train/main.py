@@ -100,14 +100,31 @@ def deserialise_array(string, hook=None):
     return dataArray
 
 
+def optional_field(request, name):
+    """Returns the field of the request data, or None when it is not sent."""
+    if name in request.data:
+        return request.data[name]
+    return None
+
+
 class VFLClient():
     def __init__(self, data, learning_rate=0.01, model_state=None, optimiser_state=None):
+        # The scaler is fitted on all rows, so a batch is scaled like the full set.
         self.data = torch.tensor(StandardScaler().fit_transform(data)).float()
+        self.batch = self.data
         self.model = ClientModel(data.shape[1])
         if model_state is not None:
             self.model.load_state_dict(model_state)
 
         self.optimiser = None
+        self.embedding = None
+
+    def select_rows(self, indexes=None):
+        """Uses the rows the server sampled (FedBCD), or all rows (baseline)."""
+        if indexes is None:
+            self.batch = self.data
+        else:
+            self.batch = self.data[torch.tensor(indexes, dtype=torch.long)]
 
     def create_optimiser(self, learning_rate):
         if self.optimiser is None:
@@ -115,20 +132,32 @@ class VFLClient():
                 self.model.parameters(), lr=learning_rate)
 
     def train_model(self):
-        self.embedding = self.model(self.data)
+        self.embedding = self.model(self.batch)
         return serialise_array(self.embedding.detach().numpy())
 
-    def gradient_descent(self, gradients):
+    def gradient_descent(self, gradients, steps=1):
+        """Runs `steps` local steps with the same server gradients.
+
+        Baseline uses one step. FedBCD uses Q steps: the model changes after each
+        step, so steps after the first compute the embedding again.
+        """
         if self.optimiser is None:
             logger.error("Optimiser is not defined.")
 
-        try:
-            self.model.zero_grad()
-            # embedding = self.model(self.data)
-            self.embedding.backward(torch.from_numpy(gradients))
-            self.optimiser.step()
-        except Exception as e:
-            logger.error(f"Error occurred: {e}")
+        gradients = torch.from_numpy(gradients)
+        for step in range(steps):
+            try:
+                # The embedding of train_model is still valid for the first step.
+                embedding = self.embedding
+                self.embedding = None
+                if embedding is None:
+                    embedding = self.model(self.batch)
+                self.model.zero_grad()
+                embedding.backward(gradients)
+                self.optimiser.step()
+            except Exception as e:
+                logger.error(f"Error occurred in local step {step}: {e}")
+                return
 
 
 # # Note: Gradients sent by server are for this client only to preserve privacy
@@ -187,6 +216,9 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                 logger.info("Received a vflTrainRequest.")
 
                 try:
+                    indexes = optional_field(request, "sample_batch_indexes")
+                    vfl_client.select_rows(
+                        None if indexes is None else deserialise_array(indexes.string_value))
                     embeddings = vfl_client.train_model()
                     data = Struct()
                     data.update({"embeddings":  embeddings})
@@ -210,8 +242,11 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                     logger.info(msComm.data)
                     gradients = None
 
+                steps = optional_field(request, "communication_frequency")
+                steps = 1 if steps is None else max(1, int(steps.number_value))
+
                 try:
-                    vfl_client.gradient_descent(gradients)
+                    vfl_client.gradient_descent(gradients, steps)
                 except Exception as e:
                     logger.error(f"Unexpected error: {e}")
 

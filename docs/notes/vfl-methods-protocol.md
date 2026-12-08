@@ -26,9 +26,9 @@ The `type` field of the data request selects the handler.
 |------|---------|-----------------------------|----------------------------------------------------------------|------------------------|
 | 1    | server  | `vflSampleBatchRequest`     | `sample_batch_size`                                            | `sample_batch_indexes` |
 | 2    | clients | `vflTrainRequest`           | `sample_batch_indexes`                                         | `embeddings`           |
-| 3    | server  | `vflAggregateRequest`       | `embeddings[]`, `trainingBacktrack`                            | `gradients[]`          |
+| 3    | server  | `vflAggregateRequest`       | `embeddings[]`, `trainingBacktrack`, `sample_batch_indexes`, `apply_update: false` | `gradients[]` |
 | 4a   | clients | `vflGradientDescentRequest` | `gradients`, `learning_rate`, `communication_frequency`        | (empty)                |
-| 4b   | server  | `vflLocalUpdateRequest`     | `embeddings[]`, `trainingBacktrack`, `communication_frequency` | `accuracies[]`         |
+| 4b   | server  | `vflLocalUpdateRequest`     | `communication_frequency`                                      | `accuracies[]`         |
 
 - Steps 4a and 4b run in parallel (one barrier, phase `local_update`).
 - Q = `communication_frequency`. Sync rounds = `cycles / Q`.
@@ -51,11 +51,30 @@ The `type` field of the data request selects the handler.
 2. Client gradient step: baseline uses the cached embedding. FedBCD computes it
    again. With Q = 1 the result is the same (the model did not change).
 3. Server aggregate: baseline steps the optimizer and returns accuracy. FedBCD
-   does not. The merged server needs an explicit field to select the
-   behaviour (proposal: `apply_update`, default `true` = baseline).
+   does not. The merged server selects this with `apply_update` (default
+   `true` = baseline).
 4. Accuracy is not comparable between methods: baseline measures the full
    training set after the step; FedBCD measures the mini-batch before the step.
 5. Policy handling: `fed-bcd` uses polling (`checkPolicyUpdate`) and direct
    orchestrator calls. This branch uses the event-driven `policyWatcher`.
    Keep the event-driven version for both methods.
 
+
+## Merged services (Stage 3)
+
+One `vfl-train` and one `vfl-train-model` image serve both methods. A field
+that is not sent keeps the baseline behaviour:
+
+| Field                     | Message                                          | Absent means       |
+|---------------------------|--------------------------------------------------|--------------------|
+| `sample_batch_indexes`    | `vflTrainRequest`, `vflAggregateRequest`         | all rows           |
+| `communication_frequency` | `vflGradientDescentRequest`, `vflLocalUpdateRequest` | 1 step         |
+| `apply_update`            | `vflAggregateRequest`                            | `true` (baseline)  |
+
+- The server does not keep the sampled rows between messages: each
+  `vflAggregateRequest` selects its labels from `sample_batch_indexes`. So a
+  baseline job after a FedBCD job uses all labels again.
+- The server keeps the embeddings of the last `vflAggregateRequest` for
+  `vflLocalUpdateRequest`, so that message does not send them again.
+- `sample_batch_size` must be between 1 and the number of rows. Otherwise the
+  reply has an `error` field and no indexes.

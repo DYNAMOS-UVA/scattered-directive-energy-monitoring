@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-targets := sql-query vfl-train-model vfl-train vfl-train-demo vfl-train-model-demo
+targets := sql-query vfl-train-model vfl-train vfl-dp vfl-train-demo vfl-train-model-demo
 datasets := "../configuration/datasets/"
 branch_name := $(shell git rev-parse --abbrev-ref HEAD)
 dockerhub_account := $(shell bash -c 'source ../dynamos.conf && echo $$DOCKERHUB_ACCOUNT')
@@ -10,7 +10,7 @@ BUILD_BOTH ?= 1
 
 .PHONY: proto $(targets) dynamos vfl vfl-demo
 
-vfl: vfl-train vfl-train-model
+vfl: vfl-train vfl-train-model vfl-dp
 vfl-demo: vfl-train-demo vfl-train-model-demo
 
 proto:

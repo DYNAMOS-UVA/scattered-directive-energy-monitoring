@@ -1,7 +1,10 @@
 [
   {
     "name": "vflTrainModelRequest",
-    "requiredServices": ["vfl-train-model", "vfl-train"]
+    "requiredServices": ["vfl-train-model", "vfl-train"],
+    "optionalServices": {
+      "vfl-dp": "differential-privacy"
+    }
   },
   {
     "name": "vflTrainRequest",

@@ -78,8 +78,10 @@ so a node keeps its cached copy of a tag. After pushing a new image under an
 existing tag, remove the old image from the nodes (or use a new tag) before
 restarting. The installation scripts end by running
 `configuration/prepull-images.sh`, which pulls the job images (`vfl-train-model`,
-`vfl-train` and `sidecar`) into the local Docker daemon so the first request
-does not wait for downloads. Override the list with `PREPULL_IMAGES`.
+`vfl-train`, `vfl-dp` and `sidecar`) into the local Docker daemon so the first request
+does not wait for downloads. Images that already exist locally are not pulled again
+(a warning is printed); remove them with `docker rmi` to refresh them. Override the
+list with `PREPULL_IMAGES`.
 
 Python image builds, such as `cd python && make vfl`, build and push both
 `latest` and the current Git branch tag by default. Set `PUSH=0` to build
@@ -298,6 +300,58 @@ The S6 default scenario revokes `clientthree`. The result confirms the expected 
 **Policy effect:** the client exclusion takes effect from round 4. The server remains permitted and two clients remain available, so the VFL acceptance rule remains satisfied.
 
 **Configuration recorded in the result:** ten total rounds; policy-check interval of one round.
+
+---
+
+## Differential privacy for VFL (opt-in)
+
+A VFL request can add a differential-privacy (DP) stage, `vfl-dp`, to each client's job. After `vfl-train` computes its embeddings, the stage clips every row to a maximum L2 norm and adds Gaussian noise, so only noised embeddings leave the client. Without the option, the job chain and results are unchanged.
+
+Enable it in the request and set the privacy target in `data_request.data`:
+
+```json
+{
+  "type": "vflTrainModelRequest",
+  "user": {"id": "GUID", "userName": "requestor"},
+  "dataProviders": ["clientone", "clienttwo", "clientthree", "server"],
+  "data_request": {
+    "type": "vflTrainModelRequest",
+    "data": {"cycles": 10, "learning_rate": 0.1, "dp_epsilon": 8.0, "dp_delta": 1e-5, "dp_clip_norm": 5.0},
+    "options": {"differential-privacy": true},
+    "requestMetadata": {}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `options.differential-privacy` | Adds the `vfl-dp` stage to the chain. |
+| `dp_epsilon` | Required. Total epsilon over all `cycles` rounds. |
+| `dp_delta` | Optional, default `1e-5`. |
+| `dp_clip_norm` | Optional, default `5.0`. Per-row L2 clip of the embeddings. |
+
+The `dp_*` fields without the option, or the option without `dp_epsilon`, are rejected. Two ways to trigger a run:
+
+```bash
+# Scenario S8: very small epsilon (default 0.1), checks the run and the reported privacy budget
+bash scripts/vfl-scenario-s8-differential-privacy.sh
+DP_EPSILON=8 CYCLES=10 bash scripts/vfl-scenario-s8-differential-privacy.sh
+
+# Single request without assertions (optionally DP_DELTA, DP_CLIP_NORM)
+DP_EPSILON=8 CYCLES=10 bash scripts/single_request.sh
+```
+
+S8 fails unless every round trained with all three clients, each client released noised embeddings once per round, and the privacy spent after the last round equals the requested epsilon. Its final status JSON is saved under `results/vfl-scenarios/`. A very small epsilon needs very large noise (about `sigma = 1075` for `dp_epsilon=0.1`, 5 rounds and the default clip norm of 5), so accuracy stays near chance; this run checks the PET path, not utility. The other scenarios send the same request as before unless `DP_EPSILON` is set.
+
+**How it works.** The noise scale is chosen so that releasing the embeddings once per round for `cycles` rounds stays within (`dp_epsilon`, `dp_delta`), using zCDP composition. The stage keeps a per-job count of releases and refuses to release more than `cycles`. It never forwards raw embeddings: on any error it withholds them and the run fails.
+
+**Verification.** Before round 0 the gateway pings every client and fails the run if a client does not answer through the `vfl-dp` stage. It also rejects any client response that was not noised.
+
+**Reported privacy.** `metadata.differential_privacy` in the run result lists the target, `sigma`, sensitivity and the privacy spent per client (`epsilon_spent_max` is the largest). Each entry in `results` has a `differential_privacy` object with the per-client budget after that round. If a run stops early, the spent epsilon is lower than the target.
+
+**Deployment.** Build the image with `cd python && make vfl-dp` (also built by `make vfl`) and use a tag the agents resolve (`DYNAMOS_IMAGE_TAG`). The chain definition is in `configuration/etcd_launch_files/` (`microservices.json`, `requestType.json`), so etcd must be re-seeded after updating those files, as for any configuration change.
+
+**Limitations.** The guarantee is per release of the clipped embeddings, with the privacy unit being one row (replace-one adjacency, sensitivity `2 × dp_clip_norm`). Embeddings are released every round and the models depend on earlier noised releases, so this is not a proof of end-to-end ε-DP for the whole training run. Only the client-to-server embeddings are protected, not the gradients sent back.
 
 ---
 

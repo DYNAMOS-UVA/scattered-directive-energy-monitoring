@@ -104,6 +104,7 @@ cleanup() {
     local pid
     for pid in "${PORT_FORWARD_PIDS[@]+"${PORT_FORWARD_PIDS[@]}"}"; do
         kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
     done
     exit "$exit_code"
 }
@@ -130,13 +131,33 @@ print("invalid:", sorted(d.get("invalid_dataproviders") or []))'
 }
 
 # submit_vfl_request — submits a vflTrainModelRequest and sets REQUEST_ID.
+# Setting DP_EPSILON adds the opt-in vfl-dp stage (DP_DELTA and DP_CLIP_NORM are
+# optional); without it the request is exactly the one the other scenarios send.
 FINAL_STATUS_FILE="/tmp/vfl-scenario-final-status.json"
 RESULTS_DIR="${RESULTS_DIR:-${REPO_ROOT}/results/vfl-scenarios}"
 SCENARIO_NAME="${SCENARIO_NAME:-scenario}"
 REQUEST_ID=""
+DP_EPSILON="${DP_EPSILON:-}"
+DP_DELTA="${DP_DELTA:-}"
+DP_CLIP_NORM="${DP_CLIP_NORM:-}"
 
 submit_vfl_request() {
-    log "Submitting vflTrainModelRequest (cycles=${CYCLES}, policy_check_interval=${POLICY_CHECK_INTERVAL}, training_backtrack=${TRAINING_BACKTRACK})"
+    local options_json="" dp_fields="" dp_note="" number='^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+
+    if [ -n "$DP_EPSILON" ]; then
+        local name value
+        for name in DP_EPSILON DP_DELTA DP_CLIP_NORM; do
+            value="${!name}"
+            [ -z "$value" ] || [[ "$value" =~ $number ]] || fail "${name} must be a positive number, got '${value}'"
+        done
+        options_json=", \"options\": {\"differential-privacy\": true}"
+        dp_fields=", \"dp_epsilon\": ${DP_EPSILON}"
+        [ -z "$DP_DELTA" ] || dp_fields+=", \"dp_delta\": ${DP_DELTA}"
+        [ -z "$DP_CLIP_NORM" ] || dp_fields+=", \"dp_clip_norm\": ${DP_CLIP_NORM}"
+        dp_note=", differential privacy epsilon=${DP_EPSILON}"
+    fi
+
+    log "Submitting vflTrainModelRequest (cycles=${CYCLES}, policy_check_interval=${POLICY_CHECK_INTERVAL}, training_backtrack=${TRAINING_BACKTRACK}${dp_note})"
     local response
 
     response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
@@ -156,9 +177,9 @@ submit_vfl_request() {
                     \"policy_reintroduction\": -1,
                     \"training_backtrack\": ${TRAINING_BACKTRACK},
                     \"communication_frequency\": 15,
-                    \"sample_batch_size\": 256
+                    \"sample_batch_size\": 256${dp_fields}
                 },
-                \"requestMetadata\": {}
+                \"requestMetadata\": {}${options_json}
             }
         }")
     echo "Response: ${response}"

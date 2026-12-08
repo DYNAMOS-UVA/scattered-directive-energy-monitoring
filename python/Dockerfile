@@ -12,7 +12,7 @@ RUN mkdir datasets
 RUN mkdir protofiles
 
 COPY requirements.txt .
-COPY *_requirements.txt .
+COPY *requirements.txt .
 COPY ./*.py /app/$NAME
 COPY ./protofiles/*.py /app/protofiles
 

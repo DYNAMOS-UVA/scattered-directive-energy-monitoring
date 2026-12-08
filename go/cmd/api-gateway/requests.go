@@ -247,10 +247,13 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 
 // runVFLTrainingRound runs one VFL round and returns the recorded phases
 // (client_forward, server_aggregate, client_update), including partial ones on error.
-func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, serverAuth string, serverUrl string, learning_rate float64, trainingBacktrack int64) (float64, []*phaseRecorder, error) {
+// With dp set, a client response only counts if the vfl-dp stage noised it, and the
+// stage's per-client report is returned.
+func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, serverAuth string, serverUrl string, learning_rate float64, trainingBacktrack int64, dp *dpConfig) (float64, []*phaseRecorder, map[string]dpClientReport, error) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	responses := map[string]string{}
+	dpReports := map[string]dpClientReport{}
 	var phases []*phaseRecorder
 
 	forward := startPhase("client_forward")
@@ -280,11 +283,14 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 		endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", url, target)
 
 		dataRequest["type"] = "vflTrainRequest"
+		if dp != nil {
+			dataRequest["data"] = dp.requestData()
+		}
 
 		dataRequestJson, err := json.Marshal(dataRequest)
 		if err != nil {
 			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, err
+			return 0., phases, nil, err
 		}
 
 		go func(tgt string) {
@@ -300,6 +306,16 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 					logger.Sugar().Error("Unmarshalling response did not go well: ", err)
 				}
 
+				var report dpClientReport
+				dpApplied := true
+				if dp != nil {
+					report, err = parseDPReport(responseJson.Metadata)
+					if err != nil {
+						logger.Sugar().Errorf("Rejecting response from client %s, differential privacy not applied: %v", tgt, err)
+						dpApplied = false
+					}
+				}
+
 				dataJson := responseJson.Data.AsMap()
 				embeddings, ok := dataJson["embeddings"].(string)
 
@@ -311,9 +327,14 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 
 				logger.Sugar().Info("Received training response from client: ", auth, " at url: ", url)
 
-				mu.Lock()
-				responses[tgt] = embeddings
-				mu.Unlock()
+				if dpApplied {
+					mu.Lock()
+					responses[tgt] = embeddings
+					if dp != nil {
+						dpReports[tgt] = report
+					}
+					mu.Unlock()
+				}
 			}
 
 			wg.Done()
@@ -326,7 +347,7 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 	if len(responses) != len(clients) {
 		logger.Sugar().Errorf("Expected %d responses, but got %d", len(clients), len(responses))
 
-		return 0., phases, fmt.Errorf("One or more clients failed to respond during training round")
+		return 0., phases, dpReports, fmt.Errorf("One or more clients failed to respond during training round")
 	}
 
 	aggregate := startPhase("server_aggregate")
@@ -362,7 +383,7 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 	dataRequestJson, err := json.Marshal(dataRequest)
 	if err != nil {
 		logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-		return 0., phases, err
+		return 0., phases, dpReports, err
 	}
 
 	responseData, error := aggregate.send(target, endpoint, dataRequestJson)
@@ -388,7 +409,7 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 	aggregate.finish()
 
 	if len(gradients) != len(clientOrder) {
-		return accuracy, phases, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
+		return accuracy, phases, dpReports, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
 	}
 
 	update := startPhase("client_update")
@@ -412,7 +433,7 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 		dataRequestJson, err := json.Marshal(dataRequest)
 		if err != nil {
 			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, err
+			return 0., phases, dpReports, err
 		}
 
 		go func() {
@@ -430,7 +451,7 @@ func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, 
 	wg.Wait()
 	update.finish()
 
-	return accuracy, phases, nil
+	return accuracy, phases, dpReports, nil
 }
 
 // vflPolicyAdmits applies the VFL admission rule to the providers the policy
@@ -571,12 +592,23 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		logger.Sugar().Debug("policy_removal round: ", policy_removal, ", policy_reintroduction round: ", policy_reintroduction, ", policy_check_interval: ", policyCheckInterval)
 	}
 
+	dp, err := parseDPConfig(dataRequest, data, cycles)
+	if err != nil {
+		logger.Sugar().Errorf("Rejecting request, invalid differential privacy settings: %v", err)
+		rejectTrainingRequest(requestID)
+		return []byte{}
+	}
+
 	metadata := map[string]any{
 		"total_rounds":          cycles,
 		"policy_removal":        policy_removal,
 		"training_backtrack":    trainingBacktrack,
 		"policy_reintroduction": policy_reintroduction,
 		"policy_check_interval": policyCheckInterval,
+	}
+	dpLatest := map[string]dpClientReport{}
+	if dp != nil {
+		metadata["differential_privacy"] = dp.summary(dpLatest)
 	}
 
 	// logger.Sugar().Debug("metadata: ", metadata)
@@ -612,6 +644,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	}
 
 	var noPing atomic.Bool
+	var dpStageMissing atomic.Bool
 
 	warmup := startPhase("warmup")
 	for auth, url := range authorizedProviders {
@@ -622,9 +655,13 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		go func() {
 			// TODO: Repeat ping until no error, after 5 tries, cancel request
 			for i := range 5 {
-				_, err := warmup.send(target, endpoint, dataRequestJson)
+				response, err := warmup.send(target, endpoint, dataRequestJson)
 
 				if err == nil {
+					// Clients must answer through the vfl-dp stage before any embeddings are requested
+					if dp != nil && target != "server" && responseMetadata(response)["dp_stage"] != "1" {
+						dpStageMissing.Store(true)
+					}
 					break
 				}
 
@@ -644,8 +681,18 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		logger.Sugar().Error("No ping from a client or the server. Something is wrong.")
 	}
 
+	if dp != nil && (dpStageMissing.Load() || noPing.Load()) {
+		logger.Sugar().Error("Differential privacy was requested but the vfl-dp stage could not be confirmed on every client.")
+		metadata["stop_reason"] = "differential privacy was requested but the vfl-dp stage could not be confirmed on every client"
+		trainingFailed = true
+	}
+
 	logger.Sugar().Info("Running VFL for ", cycles, " rounds")
 	for round := range cycles {
+		if trainingFailed {
+			break
+		}
+
 		logger.Sugar().Info("Running VFL training round ", round)
 		roundStart := time.Now()
 		var policyCheckDuration time.Duration
@@ -782,7 +829,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		numClients = len(clients)
 
 		logger.Sugar().Info("- Sending training request")
-		accuracy, phases, err := runVFLTrainingRound(dataRequest, clients, serverAuth, serverUrl, learning_rate, trainingBacktrack)
+		accuracy, phases, dpReports, err := runVFLTrainingRound(dataRequest, clients, serverAuth, serverUrl, learning_rate, trainingBacktrack, dp)
 		roundDuration := time.Since(roundStart)
 		logger.Sugar().Info("- Intermediate accuracy achieved: ", accuracy, " for round ", round)
 		finalAccuracy = accuracy
@@ -799,6 +846,12 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			"accuracy":    metadata_accuracy,
 			"clients":     numClients,
 			"timing":      roundTiming(roundDuration, policyCheckDuration, phases, timingTotals),
+		}
+		if dp != nil {
+			for client, report := range dpReports {
+				dpLatest[client] = report
+			}
+			result["differential_privacy"] = dpReports
 		}
 		results = append(results, result)
 		v, _ := trainingRequests.Load(requestID)
@@ -861,6 +914,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	}
 	timingTotals.timing.report(runSummary)
 	metadata["timing"] = runSummary
+	if dp != nil {
+		metadata["differential_privacy"] = dp.summary(dpLatest)
+	}
 
 	response := map[string]any{
 		"jobId":    jobId,

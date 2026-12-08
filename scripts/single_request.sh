@@ -7,6 +7,7 @@ API_BASE_URL="${API_BASE_URL:-http://localhost:${API_PORT}/api/v1}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-5}"
 MAX_POLLS="${MAX_POLLS:-120}"
 CYCLES="${CYCLES:-10}"
+VFL_METHOD="${VFL_METHOD:-baseline}"
 # Set DP_EPSILON to enable the vfl-dp differential-privacy stage (DP_DELTA and DP_CLIP_NORM are optional)
 DP_EPSILON="${DP_EPSILON:-}"
 DP_DELTA="${DP_DELTA:-}"
@@ -53,7 +54,7 @@ if [ -n "$DP_EPSILON" ]; then
     fi
 fi
 
-echo "Sending vflTrainModelRequest with cycles=${CYCLES}${DP_EPSILON:+ and differential privacy (epsilon=${DP_EPSILON})}..."
+echo "Sending vflTrainModelRequest with vfl_method=${VFL_METHOD}, cycles=${CYCLES}${DP_EPSILON:+ and differential privacy (epsilon=${DP_EPSILON})}..."
 
 response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
     -H "Host: api-gateway.api-gateway.svc.cluster.local" \
@@ -68,6 +69,7 @@ response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
         \"data_request\": {
             \"type\": \"vflTrainModelRequest\",
             \"data\": {
+                \"vfl_method\": \"${VFL_METHOD}\",
                 \"learning_rate\": 0.1,
                 \"cycles\": ${CYCLES},
                 \"policy_removal\": -1,

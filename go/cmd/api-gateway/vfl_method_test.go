@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDefaultVFLMethodIsRegistered(t *testing.T) {
 	method, ok := vflMethods[defaultVFLMethod]
@@ -56,5 +59,52 @@ func TestIsPolicyEventRound(t *testing.T) {
 				t.Errorf("isPolicyEventRound(cycle=%d, round=%d) = %v, want %v", tt.cycle, tt.round, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestVFLMethodFromRequest(t *testing.T) {
+	tests := []struct {
+		name        string
+		dataRequest map[string]any
+		want        string
+		wantErr     bool
+	}{
+		{"no data", map[string]any{}, "baseline", false},
+		{"no vfl_method", map[string]any{"data": map[string]any{"cycles": 10.0}}, "baseline", false},
+		{"baseline", map[string]any{"data": map[string]any{"vfl_method": "baseline"}}, "baseline", false},
+		{"case and spaces", map[string]any{"data": map[string]any{"vfl_method": " Baseline "}}, "baseline", false},
+		{"unknown", map[string]any{"data": map[string]any{"vfl_method": "nope"}}, "", true},
+		{"empty", map[string]any{"data": map[string]any{"vfl_method": ""}}, "", true},
+		{"not a string", map[string]any{"data": map[string]any{"vfl_method": 1.0}}, "", true},
+		{"null", map[string]any{"data": map[string]any{"vfl_method": nil}}, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method, err := vflMethodFromRequest(tt.dataRequest)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got method %q", method.name())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if method.name() != tt.want {
+				t.Errorf("method = %q, want %q", method.name(), tt.want)
+			}
+		})
+	}
+}
+
+func TestVFLMethodFromRequestErrorListsSupportedMethods(t *testing.T) {
+	_, err := vflMethodFromRequest(map[string]any{"data": map[string]any{"vfl_method": "nope"}})
+	if err == nil {
+		t.Fatal("want error for unknown method")
+	}
+	for _, name := range vflMethodNames() {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not list method %q", err.Error(), name)
+		}
 	}
 }

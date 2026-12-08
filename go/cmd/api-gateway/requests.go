@@ -107,6 +107,17 @@ func requestHandler() http.HandlerFunc {
 			return
 		}
 
+		// A VFL request must select a known method before the job is accepted.
+		if apiReqApproval.Type == "vflTrainModelRequest" {
+			if _, err := vflMethodFromRequest(dataRequestInterface); err != nil {
+				logger.Sugar().Errorf("Rejecting VFL request: %v", err)
+				respBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write(respBytes)
+				return
+			}
+		}
+
 		dataRequestOptions := &api.DataRequestOptions{}
 		dataRequestOptions.Options = make(map[string]bool)
 		if err := json.Unmarshal(apiReqApproval.DataRequest, &dataRequestOptions); err != nil {
@@ -388,7 +399,16 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		return []byte{}
 	}
 
+	// requestHandler already checked the method, so an error here is unexpected.
+	method, err := vflMethodFromRequest(dataRequest)
+	if err != nil {
+		logger.Sugar().Errorf("Rejecting request: %v", err)
+		rejectTrainingRequest(requestID)
+		return []byte{}
+	}
+
 	metadata := map[string]any{
+		"vfl_method":            method.name(),
 		"total_rounds":          cycles,
 		"policy_removal":        policy_removal,
 		"training_backtrack":    trainingBacktrack,
@@ -476,8 +496,6 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		trainingFailed = true
 	}
 
-	// Stage 2 selects the method from the request. Until then, every request runs baseline.
-	method := vflMethods[defaultVFLMethod]
 	totalRounds := method.rounds(cycles)
 
 	logger.Sugar().Info("Running VFL (", method.name(), ") for ", totalRounds, " rounds")

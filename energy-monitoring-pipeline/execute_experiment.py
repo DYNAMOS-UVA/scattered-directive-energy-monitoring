@@ -54,6 +54,8 @@ execute_policy_aware = False
 run_baseline = False
 run_custom = False
 custom_container = ""
+vfl_method = None
+cycles = None
 output_path = ""
 relative_path = ""
 
@@ -93,13 +95,19 @@ def main():
     baseline_str = "(baseline)" if run_baseline else ""
     custom_container_str = f"({custom_container})" if run_custom else ""
     policy_aware_str = "(Policy aware)" if execute_policy_aware else ""
-    print(f"============= Execute experiment {baseline_str} {custom_container_str} {policy_aware_str} =============")
+    vfl_method_str = f"(VFL method: {vfl_method})" if vfl_method else ""
+    cycles_str = f"(cycles: {cycles})" if cycles is not None else ""
+    print(f"============= Execute experiment {baseline_str} {custom_container_str} {policy_aware_str} {vfl_method_str} {cycles_str} =============")
     
     iterations_no = int(iterations) if not iterations is None else conf.EXPERIMENT_RUNS_NO 
     execute_experiment(iterations_no)
 
 def _get_request_approval_body():
-    data_body = REQUEST_APPROVAL_POLICY_AWARE_DATA_BODY if execute_policy_aware else REQUEST_APPROVAL_DATA_BODY
+    data_body = dict(REQUEST_APPROVAL_POLICY_AWARE_DATA_BODY if execute_policy_aware else REQUEST_APPROVAL_DATA_BODY)
+    if vfl_method:
+        data_body["vfl_method"] = vfl_method
+    if cycles is not None:
+        data_body["cycles"] = cycles
 
     return {
         "type": "vflTrainModelRequest",
@@ -396,6 +404,8 @@ def _resolve_args():
     global relative_path
     global execute_policy_aware
     global is_local
+    global vfl_method
+    global cycles
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-b", "--baseline", action='store_true')
@@ -403,6 +413,8 @@ def _resolve_args():
     parser.add_argument("-op", "--output-prefix")
     parser.add_argument("-c", "--custom")
     parser.add_argument("-i", "--iterations")
+    parser.add_argument("-m", "--vfl-method", help="VFL method to run, for example baseline. Default: the api-gateway default (baseline).")
+    parser.add_argument("--cycles", type=int, help="Number of training cycles. Default: the value in the request body.")
     utils.add_boolean_argument(parser, conf.F_ARGUMENT)
     
     args = parser.parse_args()
@@ -411,6 +423,8 @@ def _resolve_args():
     execute_policy_aware = args.policy_aware
     run_custom = args.custom is not None
     is_local = not args.fabric_mode
+    vfl_method = args.vfl_method
+    cycles = args.cycles
 
     output_path, relative_path = _resolve_output_path(args.output_prefix, is_local)
 

@@ -62,9 +62,10 @@ func send(ctx context.Context, message amqp.Publishing, target string, s *server
 		opt(&retryOpts)
 	}
 
-	// Create a returns channel
-	returns := make(chan amqp.Return)
-	s.channel.NotifyReturn(returns)
+	// A return of this message (for example NO_ROUTE) arrives on returns.
+	messageId, returns := s.returns.register()
+	defer s.returns.unregister(messageId)
+	message.MessageId = messageId
 
 	if message.Headers == nil {
 		message.Headers = amqp.Table{}

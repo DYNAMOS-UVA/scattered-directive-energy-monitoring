@@ -40,6 +40,7 @@ type serverInstance struct {
 	pb.UnimplementedMicroserviceServer
 	consumerManager  *ConsumerManager
 	channel          *amqp.Channel
+	returns          *returnRouter // routes unroutable messages back to their send
 	conn             *amqp.Connection
 	routingKey       string
 	algorithmTimings algorithmTimings
@@ -56,6 +57,7 @@ func (s *serverInstance) InitRabbitMq(ctx context.Context, in *pb.InitRequest) (
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	s.returns = newReturnRouter(channel)
 
 	return &emptypb.Empty{}, nil
 }

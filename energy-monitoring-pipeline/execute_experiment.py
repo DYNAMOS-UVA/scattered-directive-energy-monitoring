@@ -14,6 +14,12 @@ import faulthandler
 
 faulthandler.enable()
 
+# The user of the requests. The eFLINT models give this user a relation with
+# the server and the clients.
+USER_NAME = "requestor"
+# Job pods are named after the user: the part before "@", with "." as "-".
+JOB_POD_PREFIX = USER_NAME.split("@")[0].replace(".", "-")
+
 # URLs
 API_BASE_URL = "http://localhost:8080/api/v1"
 REQUEST_APPROVAL_URL = f"{API_BASE_URL}/requestApproval"
@@ -113,7 +119,7 @@ def _get_request_approval_body():
         "type": "vflTrainModelRequest",
         "user": {
         "id": "GUID",
-        "userName": "evangelos.pipilikas@student.uva.nl"
+        "userName": USER_NAME
         },
         "dataProviders": REQUEST_APPROVAL_DATA_PROVIDERS,
         "data_request": {
@@ -359,7 +365,7 @@ def _retrieve_logs():
 
     for agent in conf.get_agents():
         container_name = "vfl-train" if agent != "server" else "vfl-train-model"
-        targets.append((agent, "evangelos-pipilikas", container_name))
+        targets.append((agent, JOB_POD_PREFIX, container_name))
     
     script_path = os.path.join(os.path.dirname(__file__), "..", "scripts", "retrieve_logs.sh")
     

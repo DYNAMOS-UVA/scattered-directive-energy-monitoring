@@ -12,6 +12,7 @@ from google.protobuf.struct_pb2 import Struct
 from dynamos.ms_init import NewConfiguration
 from dynamos.signal_flow import signal_continuation, signal_wait
 from dynamos.logger import InitLogger
+from dynamos.model_export import export_model, export_scaler
 import rabbitMQ_pb2 as rabbitTypes
 
 from google.protobuf.empty_pb2 import Empty
@@ -102,7 +103,9 @@ def deserialise_array(string, hook=None):
 
 class VFLClient():
     def __init__(self, data, learning_rate=0.01, model_state=None, optimiser_state=None):
-        self.data = torch.tensor(StandardScaler().fit_transform(data)).float()
+        self.feature_names = list(data.columns)
+        self.scaler = StandardScaler()
+        self.data = torch.tensor(self.scaler.fit_transform(data)).float()
         self.model = ClientModel(data.shape[1])
         if model_state is not None:
             self.model.load_state_dict(model_state)
@@ -120,15 +123,17 @@ class VFLClient():
 
     def gradient_descent(self, gradients):
         if self.optimiser is None:
-            logger.error("Optimiser is not defined.")
+            raise RuntimeError("Optimiser is not defined.")
 
-        try:
-            self.model.zero_grad()
-            # embedding = self.model(self.data)
-            self.embedding.backward(torch.from_numpy(gradients))
-            self.optimiser.step()
-        except Exception as e:
-            logger.error(f"Error occurred: {e}")
+        self.model.zero_grad()
+        self.embedding.backward(torch.from_numpy(gradients.copy()))
+        self.optimiser.step()
+
+    def export(self):
+        model = export_model(self.model, "client_linear_v1")
+        model["feature_names"] = self.feature_names
+        model["scaler"] = export_scaler(self.scaler)
+        return model
 
 
 # # Note: Gradients sent by server are for this client only to preserve privacy
@@ -210,16 +215,22 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                     logger.info(msComm.data)
                     gradients = None
 
+                data = Struct()
                 try:
                     vfl_client.gradient_descent(gradients)
                 except Exception as e:
-                    logger.error(f"Unexpected error: {e}")
+                    logger.error(f"Gradient update failed: {e}")
+                    data.update({"training_error": str(e)})
 
+                ms_config.next_client.ms_comm.send_data(msComm, data, {})
+
+            elif request.type == "vflExportModelRequest":
+                data = Struct()
                 try:
-                    data = Struct()
+                    data.update({"model": vfl_client.export()})
                 except Exception as e:
-                    logger.error(f"Unexpected error: {e}")
-
+                    logger.error(f"Model export failed: {e}")
+                    data.update({"model_export_error": str(e)})
                 ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
             elif request.type == "vflShutdownRequest":

@@ -140,6 +140,8 @@ REQUEST_ID=""
 DP_EPSILON="${DP_EPSILON:-}"
 DP_DELTA="${DP_DELTA:-}"
 DP_CLIP_NORM="${DP_CLIP_NORM:-}"
+# EXPORT_MODELS=true adds the trained models to the saved final status JSON
+EXPORT_MODELS="${EXPORT_MODELS:-false}"
 
 submit_vfl_request() {
     local options_json="" dp_fields="" dp_note="" number='^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
@@ -155,6 +157,12 @@ submit_vfl_request() {
         [ -z "$DP_DELTA" ] || dp_fields+=", \"dp_delta\": ${DP_DELTA}"
         [ -z "$DP_CLIP_NORM" ] || dp_fields+=", \"dp_clip_norm\": ${DP_CLIP_NORM}"
         dp_note=", differential privacy epsilon=${DP_EPSILON}"
+    fi
+
+    local export_field=""
+    if [ "$EXPORT_MODELS" = "true" ]; then
+        export_field=", \"export_models\": true"
+        dp_note+=", export_models"
     fi
 
     log "Submitting vflTrainModelRequest (cycles=${CYCLES}, policy_check_interval=${POLICY_CHECK_INTERVAL}, training_backtrack=${TRAINING_BACKTRACK}${dp_note})"
@@ -177,7 +185,7 @@ submit_vfl_request() {
                     \"policy_reintroduction\": -1,
                     \"training_backtrack\": ${TRAINING_BACKTRACK},
                     \"communication_frequency\": 15,
-                    \"sample_batch_size\": 256${dp_fields}
+                    \"sample_batch_size\": 256${dp_fields}${export_field}
                 },
                 \"requestMetadata\": {}${options_json}
             }

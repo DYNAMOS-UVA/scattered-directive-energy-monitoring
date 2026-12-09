@@ -303,6 +303,78 @@ The S6 default scenario revokes `clientthree`. The result confirms the expected 
 
 ---
 
+## Exporting and validating VFL models
+
+Set `data_request.data.export_models` to `true` in a `vflTrainModelRequest` to
+request a model snapshot (the default is `false`). At least one successful
+round is required. For example, set the `data` object inside `data_request` to:
+
+```json
+{"cycles": 10, "learning_rate": 0.1, "export_models": true}
+```
+
+Use the full request example below and poll `/getTrainingStatus?id=<request_id>`
+until the status is `done`. Save the response with, for example,
+`curl "http://localhost:8080/getTrainingStatus?id=<request_id>" -o status.json`
+(adjust the gateway address as needed). Its `models` field contains:
+
+- `version`, `completed_rounds` and `client_order`: the schema version, number
+  of completed rounds and server embedding order for the final round.
+- `clients`: a model keyed by participant name, with architecture, float32
+  state-dict tensors (`dtype`, `shape`, `values`), ordered `feature_names`, and
+  training-fitted scaler `mean` and `scale`.
+- `server`: the server architecture and state-dict tensors.
+
+The gateway collects the complete snapshot before shutting down the services.
+If training or export fails, status is `failed`, `metadata.stop_reason` describes
+the failure, and no partial model is returned. Each participant response is
+limited to 2 MiB. Without the option, status responses retain their existing
+shape. Results and snapshots are held in gateway memory and are lost on restart.
+
+**Security:** model parameters and scaler statistics may reveal information
+about training data. The status endpoint does not currently enforce model
+authentication or export-specific authorization; restrict network access until
+those controls are implemented. The optional DP stage only protects embedding
+releases and does not guarantee privacy for exported models.
+
+For the Titanic example, validate a saved status response against a separate,
+labeled CSV using Python with PyTorch, NumPy and pandas installed:
+
+To submit a new run, retrieve the models and validate them in one step:
+
+```bash
+bash scripts/test-vfl-model-export.sh
+```
+
+The script uses `temp/test.csv` and saves the completed status and model JSON
+under `results/vfl-model-export/`. It starts a gateway port-forward if needed;
+set `API_BASE_URL` to use an existing gateway instead. Override `VALIDATION_CSV`,
+`RESULTS_DIR`, `PYTHON`, `CYCLES`, `POLL_INTERVAL_SECONDS`, or `MAX_POLLS` as
+needed. It exits nonzero for failed training, missing/invalid models, validation
+errors, or timeouts; it does not enforce an accuracy threshold.
+
+To validate an existing response separately:
+
+```bash
+python scripts/validate_vfl_model.py status.json temp/test.csv
+```
+
+The command reports `rows`, `excluded_rows`, and `accuracy` as a fraction. It
+uses the same age bins, title extraction and categorical features as the training
+splitter, aligns to each exported feature order, and uses the exported scaler
+without fitting on validation data. Rows missing `Embarked` or `Fare` are
+excluded as in training; missing one-hot categories are zero-filled. An
+`Unnamed: 0` CSV index is currently a training feature: validation uses that
+column when present or the original row index otherwise. The supplied
+`temp/test.csv` is local and is not tracked by Git.
+
+The last reported round accuracy is training accuracy and is calculated before
+the final client update; it is not an evaluation of the exported combined model.
+Rebuild and deploy the API gateway, agent, `vfl-train` and `vfl-train-model`
+images after these changes.
+
+---
+
 ## Differential privacy for VFL (opt-in)
 
 A VFL request can add a differential-privacy (DP) stage, `vfl-dp`, to each client's job. After `vfl-train` computes its embeddings, the stage clips every row to a maximum L2 norm and adds Gaussian noise, so only noised embeddings leave the client. Without the option, the job chain and results are unchanged.

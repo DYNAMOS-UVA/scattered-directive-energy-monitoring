@@ -10,56 +10,11 @@ import torch.optim as optim
 from collections import OrderedDict
 from sklearn.preprocessing import StandardScaler
 from google.protobuf.struct_pb2 import Struct, ListValue, Value
+from titanic_preprocessing import create_features
 
 
 def filter_data(rows, columns, filter_columns):
     return [d for i, d in enumerate(rows) if columns[i] in filter_columns]
-
-
-def bin_age(age_series):
-    bins = [-np.inf, 18, 60, np.inf]
-    labels = ["Child", "Adult", "Elderly"]
-    return (
-        pd.cut(age_series, bins=bins, labels=labels, right=True)
-        .astype(str)
-        .replace("nan", "Unknown")
-    )
-
-
-def _extract_title(name_series):
-    titles = name_series.str.extract(" ([A-Za-z]+)\\.", expand=False)
-    rare_titles = {
-        "Lady",
-        "Countess",
-        "Capt",
-        "Col",
-        "Don",
-        "Dr",
-        "Major",
-        "Rev",
-        "Sir",
-        "Jonkheer",
-        "Dona",
-    }
-    titles = titles.replace(list(rare_titles), "Rare")
-    titles = titles.replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
-    return titles
-
-
-def _create_features(df):
-    # Convert 'Age' to numeric, coercing errors to NaN
-    df["Age"] = pd.to_numeric(df["Age"], errors="coerce")
-    df["Age"] = bin_age(df["Age"])
-    df["Cabin"] = df["Cabin"].str[0].fillna("Unknown")
-    df["Title"] = _extract_title(df["Name"])
-    df.drop(columns=["PassengerId", "Name", "Ticket"], inplace=True)
-    # keywords = set(df.columns)
-    # print(all_keywords)
-    df = pd.get_dummies(
-        df, columns=["Sex", "Pclass", "Embarked", "Title", "Cabin", "Age"]
-    )
-    # print(df)
-    return df
 
 
 with open('./scripts/csv_splitter_configuration.json', 'r') as file:
@@ -67,7 +22,7 @@ with open('./scripts/csv_splitter_configuration.json', 'r') as file:
 
 df = pd.read_csv(configuration["file"])
 processed_df = df.dropna(subset=["Embarked", "Fare"]).copy()
-data = _create_features(processed_df)
+data = create_features(processed_df)
 
 for partition in configuration["partitions"]:
     os.makedirs(partition["outputDirectory"], exist_ok=True)

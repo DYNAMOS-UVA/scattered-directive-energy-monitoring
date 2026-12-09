@@ -10,6 +10,7 @@ from google.protobuf.struct_pb2 import Struct
 from dynamos.ms_init import NewConfiguration
 from dynamos.signal_flow import signal_continuation, signal_wait
 from dynamos.logger import InitLogger
+from dynamos.model_export import export_model
 import rabbitMQ_pb2 as rabbitTypes
 
 from google.protobuf.empty_pb2 import Empty
@@ -128,31 +129,18 @@ class VFLServer():
             # TODO: update the architecture of the model
             self.update_server_model_architecture(new_nof_clients, backtrack)
 
-        try:
-            embedding_results = [
-                torch.from_numpy(embedding.copy())
-                for embedding in results
-            ]
-        except Exception as e:
-            logger.info(f"Converting the results to torch failed: {e}")
+        embedding_results = [torch.from_numpy(embedding.copy()) for embedding in results]
+        embeddings_aggregated = torch.cat(embedding_results, dim=1)
+        embedding_server = embeddings_aggregated.detach().requires_grad_()
+        output = self.model(embedding_server)
+        loss = self.criterion(output, self.labels)
+        loss.backward()
 
-        try:
-            embeddings_aggregated = torch.cat(embedding_results, dim=1)
-            embedding_server = embeddings_aggregated.detach().requires_grad_()
-            output = self.model(embedding_server)
-            loss = self.criterion(output, self.labels)
-            loss.backward()
+        self.optimizer.step()
+        self.optimizer.zero_grad()
 
-            self.optimizer.step()
-            self.optimizer.zero_grad()
-        except Exception as e:
-            logger.info(f"Running gradient descent failed: {e}")
-
-        try:
-            grads = embedding_server.grad.split([4]*self.nof_clients, dim=1)
-            np_gradients = [serialise_array(grad.numpy()) for grad in grads]
-        except Exception as e:
-            logger.info(f"Converting the gradients failed: {e}")
+        grads = embedding_server.grad.split([4]*self.nof_clients, dim=1)
+        np_gradients = [serialise_array(grad.numpy()) for grad in grads]
 
         with torch.no_grad():
             correct = 0
@@ -249,13 +237,6 @@ def handleAggregateRequest(msComm):
     except Exception as e:
         logger.warning(f"Error when retrieving training backtrack flag: {e}")
 
-    try:
-        data = request.data["embeddings"]
-        clients_embeddings = [deserialise_array(
-            embeddings.string_value) for embeddings in data.list_value.values]
-    except Exception as e:
-        logger.error(f"Errored when deserialising client data: {e}")
-
     # TODO: Fetch model from PVC if not loaded yet
     # try:
     #     data = request.data["model_state"].string_value
@@ -264,8 +245,15 @@ def handleAggregateRequest(msComm):
     #     logger.error(
     #         f"Errored when deserialising client model state: {e}")
 
-    # Hardcoded the number of clients for now
-    data = vfl_server.aggregate_fit(clients_embeddings, backtrack)
+    try:
+        embeddings_data = request.data["embeddings"]
+        clients_embeddings = [deserialise_array(
+            embeddings.string_value) for embeddings in embeddings_data.list_value.values]
+        data = vfl_server.aggregate_fit(clients_embeddings, backtrack)
+    except Exception as e:
+        logger.error(f"Server training failed: {e}")
+        data = Struct()
+        data.update({"training_error": str(e)})
 
     ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
@@ -309,6 +297,15 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
         elif request.type == "vflPingRequest":
             logger.info("Received a vflPingRequest.")
             ms_config.next_client.ms_comm.send_data(msComm, msComm.data, {})
+
+        elif request.type == "vflExportModelRequest":
+            data = Struct()
+            try:
+                data.update({"model": export_model(vfl_server.model, "server_linear_sigmoid_v1")})
+            except Exception as e:
+                logger.error(f"Model export failed: {e}")
+                data.update({"model_export_error": str(e)})
+            ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
         elif request.type == "vflShutdownRequest":
             logger.info("Received a vflShutdownRequest.")

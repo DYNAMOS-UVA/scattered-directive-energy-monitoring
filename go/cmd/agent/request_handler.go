@@ -112,7 +112,9 @@ func requestHandler() http.HandlerFunc {
 			span.AddAttributes(trace.Int64Attribute("requestHandler.proto.messageSize", int64(len(msgBytes))))
 			span.AddAttributes(trace.Int64Attribute("requestHandler.json.messageSize", int64(len(jsonBytes))))
 			span.AddAttributes(trace.Int64Attribute("requestHandler.String.messageSize", int64(len(msComm.Result))))
-			logger.Sugar().Debugf("msComm jsonBytes: %s", jsonBytes)
+			if request.Type != "vflExportModelRequest" {
+				logger.Sugar().Debugf("msComm jsonBytes: %s", jsonBytes)
+			}
 
 			//Handle response information
 			w.WriteHeader(http.StatusOK)

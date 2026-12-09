@@ -387,7 +387,13 @@ func getJobAcrossAgents(ctx context.Context, targetMap map[string]*pb.Compositio
 }
 
 func handleRequestApproval(ctx context.Context, validationResponse *pb.ValidationResponse, redeploy bool) {
-	result := &pb.RequestApprovalResponse{Type: "requestApprovalResponse", RequestMetadata: &pb.RequestMetadata{DestinationQueue: "api-gateway-in"}}
+	// Every reply carries the user, also an error reply: the api-gateway finds
+	// the waiting request by the user, and keeps waiting without it.
+	result := &pb.RequestApprovalResponse{
+		Type:            "requestApprovalResponse",
+		User:            validationResponse.User,
+		RequestMetadata: &pb.RequestMetadata{DestinationQueue: "api-gateway-in"},
+	}
 
 	authorizedProviders, err := getAuthorizedProviders(validationResponse)
 	if err != nil {
@@ -413,19 +419,16 @@ func handleRequestApproval(ctx context.Context, validationResponse *pb.Validatio
 	if err != nil {
 		switch e := err.(type) {
 		case *UnauthorizedProviderError:
-			logger.Sugar().Warn("Unauthorized provider error: %v", e)
-			return
+			logger.Sugar().Warnf("Unauthorized provider error: %v", e)
 		default:
 			logger.Sugar().Errorf("Error starting composition request: %v", err)
-			return
 		}
+		result.Error = err.Error()
+		c.SendRequestApprovalResponse(ctx, result)
+		return
 	}
 
-	result.Auth = &pb.Auth{}
-	result.User = &pb.User{}
-
 	result.Auth = validationResponse.Auth
-	result.User = validationResponse.User
 
 	result.AuthorizedProviders = make(map[string]string)
 	result.AuthorizedProviders = userTargets

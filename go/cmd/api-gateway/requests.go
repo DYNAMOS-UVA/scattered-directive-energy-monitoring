@@ -342,7 +342,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	var finalAccuracy float64
 	var wg sync.WaitGroup
 
-	var cycles int64 = 10
+	var cycles int64 = defaultCycles
 	var learning_rate float64 = 0.05
 	var policy_removal int64 = -1
 	var policy_reintroduction int64 = -1
@@ -392,17 +392,18 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		logger.Sugar().Debug("policy_removal round: ", policy_removal, ", policy_reintroduction round: ", policy_reintroduction, ", policy_check_interval: ", policyCheckInterval)
 	}
 
-	dp, err := parseDPConfig(dataRequest, data, cycles)
-	if err != nil {
-		logger.Sugar().Errorf("Rejecting request, invalid differential privacy settings: %v", err)
-		rejectTrainingRequest(requestID)
-		return []byte{}
-	}
-
 	// requestHandler already checked the method, so an error here is unexpected.
 	method, err := vflMethodFromRequest(dataRequest)
 	if err != nil {
 		logger.Sugar().Errorf("Rejecting request: %v", err)
+		rejectTrainingRequest(requestID)
+		return []byte{}
+	}
+
+	// Clients release embeddings once per round, so the privacy budget is split over the rounds.
+	dp, err := parseDPConfig(dataRequest, data, method.rounds(cycles))
+	if err != nil {
+		logger.Sugar().Errorf("Rejecting request, invalid differential privacy settings: %v", err)
 		rejectTrainingRequest(requestID)
 		return []byte{}
 	}
@@ -414,6 +415,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		"training_backtrack":    trainingBacktrack,
 		"policy_reintroduction": policy_reintroduction,
 		"policy_check_interval": policyCheckInterval,
+	}
+	for key, value := range method.metadata(cycles) {
+		metadata[key] = value
 	}
 	dpLatest := map[string]dpClientReport{}
 	if dp != nil {
@@ -630,6 +634,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			"accuracy":    metadata_accuracy,
 			"clients":     numClients,
 			"timing":      roundTiming(roundDuration, policyCheckDuration, phases, timingTotals),
+		}
+		for key, value := range roundResult.extra {
+			result[key] = value
 		}
 		if dp != nil {
 			for client, report := range dpReports {

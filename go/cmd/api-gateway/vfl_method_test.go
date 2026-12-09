@@ -6,17 +6,18 @@ import (
 )
 
 func TestDefaultVFLMethodIsRegistered(t *testing.T) {
-	method, ok := vflMethods[defaultVFLMethod]
-	if !ok {
+	if _, ok := vflMethods[defaultVFLMethod]; !ok {
 		t.Fatalf("default method %q is not registered", defaultVFLMethod)
-	}
-	if method.name() != defaultVFLMethod {
-		t.Fatalf("registered name %q, method name %q", defaultVFLMethod, method.name())
 	}
 }
 
+// Every method must accept a request with only its defaults.
 func TestVFLMethodsRegisteredUnderOwnName(t *testing.T) {
-	for key, method := range vflMethods {
+	for key, factory := range vflMethods {
+		method, err := factory(map[string]any{})
+		if err != nil {
+			t.Fatalf("method %q refuses its defaults: %v", key, err)
+		}
 		if key != method.name() {
 			t.Errorf("method registered as %q reports name %q", key, method.name())
 		}
@@ -73,6 +74,8 @@ func TestVFLMethodFromRequest(t *testing.T) {
 		{"no vfl_method", map[string]any{"data": map[string]any{"cycles": 10.0}}, "baseline", false},
 		{"baseline", map[string]any{"data": map[string]any{"vfl_method": "baseline"}}, "baseline", false},
 		{"case and spaces", map[string]any{"data": map[string]any{"vfl_method": " Baseline "}}, "baseline", false},
+		{"fedbcd", map[string]any{"data": map[string]any{"vfl_method": "fedbcd"}}, "fedbcd", false},
+		{"fedbcd bad setting", map[string]any{"data": map[string]any{"vfl_method": "fedbcd", "communication_frequency": 0.0}}, "", true},
 		{"unknown", map[string]any{"data": map[string]any{"vfl_method": "nope"}}, "", true},
 		{"empty", map[string]any{"data": map[string]any{"vfl_method": ""}}, "", true},
 		{"not a string", map[string]any{"data": map[string]any{"vfl_method": 1.0}}, "", true},
@@ -106,5 +109,67 @@ func TestVFLMethodFromRequestErrorListsSupportedMethods(t *testing.T) {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error %q does not list method %q", err.Error(), name)
 		}
+	}
+}
+
+func TestNewFedBCDMethod(t *testing.T) {
+	tests := []struct {
+		name      string
+		data      map[string]any
+		wantQ     int64
+		wantBatch int64
+		wantErr   bool
+	}{
+		{"defaults", map[string]any{}, 10, 64, false},
+		{"set", map[string]any{"communication_frequency": 5.0, "sample_batch_size": 256.0, "cycles": 20.0}, 5, 256, false},
+		{"cycles equal to Q", map[string]any{"communication_frequency": 4.0, "cycles": 4.0}, 4, 64, false},
+		{"Q zero", map[string]any{"communication_frequency": 0.0}, 0, 0, true},
+		{"Q negative", map[string]any{"communication_frequency": -2.0}, 0, 0, true},
+		{"Q not whole", map[string]any{"communication_frequency": 2.5}, 0, 0, true},
+		{"Q a string", map[string]any{"communication_frequency": "5"}, 0, 0, true},
+		{"batch zero", map[string]any{"sample_batch_size": 0.0}, 0, 0, true},
+		{"cycles below Q", map[string]any{"communication_frequency": 10.0, "cycles": 5.0}, 0, 0, true},
+		{"default cycles below Q", map[string]any{"communication_frequency": 15.0}, 0, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method, err := newFedBCDMethod(tt.data)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got %+v", method)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			m := method.(fedBCDMethod)
+			if m.communicationFrequency != tt.wantQ || m.sampleBatchSize != tt.wantBatch {
+				t.Errorf("Q=%d batch=%d, want Q=%d batch=%d", m.communicationFrequency, m.sampleBatchSize, tt.wantQ, tt.wantBatch)
+			}
+		})
+	}
+}
+
+func TestFedBCDMethodPlan(t *testing.T) {
+	method := fedBCDMethod{communicationFrequency: 10, sampleBatchSize: 64}
+
+	for cycles, want := range map[int64]int64{10: 1, 19: 1, 100: 10, 105: 10} {
+		if got := method.rounds(cycles); got != want {
+			t.Errorf("rounds(%d) = %d, want %d", cycles, got, want)
+		}
+	}
+	for cycle, want := range map[int64]int64{0: 0, 9: 0, 10: 1, 25: 2} {
+		if got := method.roundOf(cycle); got != want {
+			t.Errorf("roundOf(%d) = %d, want %d", cycle, got, want)
+		}
+	}
+	if !isPolicyEventRound(method, 25, 2) || isPolicyEventRound(method, 25, 25) {
+		t.Error("policy event at cycle 25 must fall in round 2")
+	}
+
+	meta := method.metadata(105)
+	if meta["synchronization_rounds"] != int64(10) || meta["scheduled_local_steps"] != int64(100) {
+		t.Errorf("metadata = %v", meta)
 	}
 }

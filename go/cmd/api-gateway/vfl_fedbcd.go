@@ -23,6 +23,7 @@ const (
 // background steps one round later. The last round waits for its steps, so the
 // run ends with all steps done.
 type fedBCDMethod struct {
+	neuralNetworkJob
 	communicationFrequency int64 // Q
 	sampleBatchSize        int64
 	overlap                bool

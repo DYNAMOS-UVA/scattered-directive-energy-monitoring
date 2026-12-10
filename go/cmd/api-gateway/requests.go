@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,8 +113,11 @@ func requestHandler() http.HandlerFunc {
 		}
 
 		// A VFL request must select a known method before the job is accepted.
-		if apiReqApproval.Type == "vflTrainModelRequest" {
-			if _, err := vflMethodFromRequest(dataRequestInterface); err != nil {
+		var vflJob vflMethod
+		if apiReqApproval.Type == vflTrainModelRequestType {
+			method, err := vflMethodFromRequest(dataRequestInterface)
+			vflJob = method
+			if err != nil {
 				logger.Sugar().Errorf("Rejecting VFL request: %v", err)
 				respBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
 				w.WriteHeader(http.StatusBadRequest)
@@ -158,6 +162,13 @@ func requestHandler() http.HandlerFunc {
 			DataProviders:    apiReqApproval.DataProviders,
 			DestinationQueue: "policyEnforcer-in",
 			Options:          dataRequestOptions.Options,
+		}
+
+		// The method's request type selects the services of the job, and its
+		// helper stewards take part without being listed by the user.
+		if vflJob != nil {
+			protoRequest.Type = vflJob.requestType()
+			protoRequest.DataProviders = withHelpers(apiReqApproval.DataProviders, vflJob.helpers())
 		}
 
 		respBytes, _ := json.Marshal(resp)
@@ -224,8 +235,12 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 
 		var response []byte
 
-		if apiReqApproval.Type == "vflTrainModelRequest" {
-			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders); !admitted {
+		if apiReqApproval.Type == vflTrainModelRequestType {
+			var helpers []string
+			if method, err := vflMethodFromRequest(dataRequestInterface); err == nil {
+				helpers = method.helpers()
+			}
+			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders, helpers); !admitted {
 				logger.Sugar().Errorf("VFL request rejected: %s", reason)
 				rejectTrainingRequest(requestID)
 				return
@@ -259,28 +274,48 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 }
 
 // vflPolicyAdmits applies the VFL admission rule to the providers the policy
-// enforcer authorised: the server is mandatory and at least one client must
-// remain. Returns a reason when the request is not admissible.
-func vflPolicyAdmits(authorizedProviders map[string]string) (bool, string) {
+// enforcer authorised: the server and every helper of the method are
+// mandatory, and at least one client must remain. Returns a reason when the
+// request is not admissible.
+func vflPolicyAdmits(authorizedProviders map[string]string, helpers []string) (bool, string) {
 	serverAuthorized := false
 	clientCount := 0
+	authorizedHelpers := map[string]bool{}
 
 	for name := range authorizedProviders {
-		if strings.ToLower(name) == "server" {
+		switch {
+		case strings.ToLower(name) == "server":
 			serverAuthorized = true
-			continue
+		case isHelper(helpers, name):
+			authorizedHelpers[strings.ToLower(name)] = true
+		default:
+			clientCount++
 		}
-		clientCount++
 	}
 
-	switch {
-	case !serverAuthorized:
+	if !serverAuthorized {
 		return false, "the server is not authorized by policy"
-	case clientCount == 0:
-		return false, "no clients are authorized by policy"
-	default:
-		return true, ""
 	}
+	for _, helper := range helpers {
+		if !authorizedHelpers[strings.ToLower(helper)] {
+			return false, fmt.Sprintf("the %s is not authorized by policy", helper)
+		}
+	}
+	if clientCount == 0 {
+		return false, "no clients are authorized by policy"
+	}
+	return true, ""
+}
+
+// withHelpers adds the helper stewards that are missing from the providers.
+func withHelpers(dataProviders []string, helpers []string) []string {
+	providers := slices.Clone(dataProviders)
+	for _, helper := range helpers {
+		if !slices.ContainsFunc(providers, func(name string) bool { return strings.EqualFold(name, helper) }) {
+			providers = append(providers, helper)
+		}
+	}
+	return providers
 }
 
 // rejectTrainingRequest marks a request failed before training started and frees
@@ -306,9 +341,9 @@ func rejectTrainingRequest(requestID string, reason ...string) {
 // reverifyVFLPolicy asks the policy enforcer whether a running VFL job may
 // continue. Each call re-runs the full approval path, including a new job
 // composition in the orchestrator, which is why checks are spaced out.
-func reverifyVFLPolicy(ctx context.Context, user *pb.User, dataProviders []string) (*pb.RequestApprovalResponse, error) {
+func reverifyVFLPolicy(ctx context.Context, requestType string, user *pb.User, dataProviders []string) (*pb.RequestApprovalResponse, error) {
 	protoRequest := &pb.RequestApproval{
-		Type:             "vflTrainModelRequest",
+		Type:             requestType,
 		User:             user,
 		DataProviders:    dataProviders,
 		DestinationQueue: "policyEnforcer-in",
@@ -453,11 +488,15 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	trainingFailed := false
 	completedRounds := 0
 
+	helpers := map[string]string{}
 	for auth, url := range authorizedProviders {
-		if strings.ToLower(auth) == "server" {
+		switch {
+		case strings.ToLower(auth) == "server":
 			serverUrl = url
 			serverAuth = auth
-		} else if url != "" {
+		case isHelper(method.helpers(), auth):
+			helpers[strings.ToLower(auth)] = url
+		case url != "":
 			clients[auth] = url
 		}
 
@@ -563,7 +602,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			if revoked, ok := policyWatch.takeRevoked(); ok {
 				logger.Sugar().Infof("- Applying policy update before round %d", round)
 
-				if stopReason := applyPolicyVerdict(revoked, authorizedProviders, clients); stopReason != "" {
+				if stopReason := applyPolicyVerdict(revoked, authorizedProviders, clients, method.helpers()); stopReason != "" {
 					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
 					logger.Sugar().Infof("   Stopping training before round %d: %s", round, stopReason)
 					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
@@ -580,7 +619,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			logger.Sugar().Infof("- Policy check before round %d (every %d rounds)", round, policyCheckInterval)
 
 			policyCheckStart := time.Now()
-			msg, err := reverifyVFLPolicy(ctx, user, dataProviders)
+			msg, err := reverifyVFLPolicy(ctx, method.requestType(), user, dataProviders)
 			policyCheckDuration = time.Since(policyCheckStart)
 			timingTotals.policyChecks += policyCheckDuration
 			timingTotals.policyCheckCount++
@@ -602,7 +641,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 				break
 			}
 
-			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders); !admitted {
+			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders, method.helpers()); !admitted {
 				logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
 				logger.Sugar().Infof("   Stopping training before round %d: %s", round, reason)
 				logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
@@ -620,7 +659,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 				}
 			}
 			for auth_provider, url := range authorizedProviders {
-				if strings.ToLower(auth_provider) == "server" {
+				if strings.ToLower(auth_provider) == "server" || isHelper(method.helpers(), auth_provider) {
 					continue
 				}
 				if _, ok := msg.AuthorizedProviders[auth_provider]; ok {
@@ -641,6 +680,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			last:              round == totalRounds-1,
 			dataRequest:       dataRequest,
 			clients:           clients,
+			helpers:           helpers,
 			serverAuth:        serverAuth,
 			serverUrl:         serverUrl,
 			learningRate:      learning_rate,

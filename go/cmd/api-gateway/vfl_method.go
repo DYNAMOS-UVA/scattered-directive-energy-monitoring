@@ -18,6 +18,7 @@ type vflRound struct {
 	last              bool  // true for the last round of the run
 	dataRequest       map[string]any
 	clients           map[string]string // client auth -> url, for the clients in this round
+	helpers           map[string]string // helper steward -> url (see vflMethod.helpers)
 	serverAuth        string
 	serverUrl         string
 	learningRate      float64
@@ -46,6 +47,42 @@ type vflMethod interface {
 	metadata(cycles int64) map[string]any
 	// runRound runs one training round.
 	runRound(round vflRound) (vflRoundResult, error)
+	// requestType is the DYNAMOS request type of the job. The agents start the
+	// services that this request type requires.
+	requestType() string
+	// helpers are the stewards the method needs besides the server and the
+	// clients. They are never clients, and the job stops without them.
+	helpers() []string
+}
+
+// DYNAMOS request types of VFL jobs. The user always sends vflTrainModelRequest;
+// the gateway asks the policy enforcer for the type of the selected method.
+const (
+	vflTrainModelRequestType = "vflTrainModelRequest"
+	vflEncryptedRequestType  = "vflEncryptedTrainModelRequest"
+)
+
+// neuralNetworkJob is the job of the methods that train the neural network
+// with vfl-train and vfl-train-model.
+type neuralNetworkJob struct{}
+
+func (neuralNetworkJob) requestType() string { return vflTrainModelRequestType }
+
+func (neuralNetworkJob) helpers() []string { return nil }
+
+// A vflRequestChecker is a method that refuses request settings it cannot use.
+type vflRequestChecker interface {
+	checkRequest(dataRequest map[string]any) error
+}
+
+// isHelper tells if a steward is one of the helpers of a method.
+func isHelper(helpers []string, steward string) bool {
+	for _, helper := range helpers {
+		if strings.EqualFold(helper, steward) {
+			return true
+		}
+	}
+	return false
 }
 
 const defaultVFLMethod = "baseline"
@@ -62,6 +99,7 @@ var vflMethods = map[string]vflMethodFactory{
 	"baseline":       newBaselineMethod,
 	"fedbcd":         newFedBCDMethod,
 	"overlap-fedbcd": newOverlapFedBCDMethod,
+	"fedencrypt":     newFedEncryptMethod,
 }
 
 // vflMethodFromRequest returns the method that a VFL data request selects in
@@ -82,7 +120,16 @@ func vflMethodFromRequest(dataRequest map[string]any) (vflMethod, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown vfl_method %q, supported: %s", name, strings.Join(vflMethodNames(), ", "))
 	}
-	return factory(data)
+	method, err := factory(data)
+	if err != nil {
+		return nil, err
+	}
+	if checker, ok := method.(vflRequestChecker); ok {
+		if err := checker.checkRequest(dataRequest); err != nil {
+			return nil, err
+		}
+	}
+	return method, nil
 }
 
 // vflMethodNames returns the names of all registered methods, sorted.

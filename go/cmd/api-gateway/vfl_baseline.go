@@ -8,7 +8,7 @@ import (
 // baselineMethod is the original VFL training: in each round the clients
 // send embeddings, the server does one update and returns gradients, and
 // the clients do one update. One round is one cycle.
-type baselineMethod struct{}
+type baselineMethod struct{ neuralNetworkJob }
 
 func newBaselineMethod(map[string]any) (vflMethod, error) { return baselineMethod{}, nil }
 

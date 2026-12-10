@@ -1,4 +1,4 @@
-# VFL methods: message protocol (baseline, FedBCD and overlap-FedBCD)
+# VFL methods: message protocol (baseline, FedBCD, overlap-FedBCD and fedEncrypt)
 
 Reference for the "VFL method per request" work.
 Sources: this branch (baseline, from `baseline-eflint-2`) and `origin/fed-bcd`.
@@ -102,3 +102,53 @@ FedBCD. The difference is in the `local_update` phase:
 - The services use a lock, so a forward pass and a background step do not
   use the model at the same time. When the number of clients changes, the
   server waits for the background steps before it changes the model.
+
+## fedEncrypt
+
+`data.vfl_method: "fedencrypt"` is VFL with functional encryption (FedV): a
+logistic regression that no party can read the data of another party from.
+It uses other services than the methods above, so it is a different job:
+
+- **Request type.** The user still sends `vflTrainModelRequest`. The gateway
+  asks the policy enforcer for `vflEncryptedTrainModelRequest`. That request
+  type requires `vfl-aggregator`, `vfl-authority` and `vfl-party`, so the agents
+  start these services instead of `vfl-train` and `vfl-train-model`. Each
+  service handles the messages for its own steward and relays the others.
+- **Helper stewards.** The job needs two more agents: `aggregator` and
+  `authority`. The gateway adds them to the data providers, so the request body
+  is the same for all methods. They are never clients. Without both of them the
+  job is refused, and the job stops when a policy change removes one of them.
+- **Parties.** The clients (sorted) and then the server. The clients hold the
+  features, the server holds the labels (`outcomeData.csv`).
+- **Not supported:** differential privacy and `export_models`. The request is
+  refused with HTTP 400.
+
+Key setup (phase `key_setup`), in the first round and again in each round where
+the set of parties changed (for example after a policy change):
+
+| Step | To | Message | Sends | Returns |
+|------|----|---------|-------|---------|
+| 1 | authority | `vflInitializeRequest` | `parties_size`, `batch_size` | `mife_encryption_keys` (one per party), `mife_public_key`, `sife_public_key` |
+| 2 | each party | `vflInitializeRequest` | its `mife_encryption_key`, `sife_public_key` | `features_size` (0 for the server) |
+| 3 | aggregator | `vflInitializeRequest` | `parties_size`, `batch_size`, both public keys, `parties_features`, `learning_rate` | `weights` (one per client) |
+
+The aggregator keeps the weights of the clients it already knows, so a client
+that stays keeps its learned weights when the keys change.
+
+One round (one cycle):
+
+| Phase | To | Message | Sends | Returns |
+|-------|----|---------|-------|---------|
+| `server_sample` | server | `vflSampleBatchRequest` | `sample_batch_size` | `sample_batch_indexes` |
+| `party_encrypt` | each party | `vflExtractCiphertextsRequest` | `sample_batch_indexes`, `weights` (clients only) | `feature_dimension`, `sample_dimension` (clients only) |
+| `authority_feature_keys` | authority | `vflMIFEDKGenerationRequest` | - | `dks_features_mife` |
+| `aggregator_features` | aggregator | `vflFeaturesDecryptionRequest` | `dks_features_mife`, `encrypted_features_dimension` | `decrypted_features_dimension` |
+| `server_error` | server | `vflCalculateAccuracyRequest` | `decrypted_features_dimension` | `batch_accuracy`, `batch_loss`, `logistic_error` |
+| `authority_sample_key` | authority | `vflSIFEDKGenerationRequest` | `logistic_error` | `dk_samples_sife` |
+| `aggregator_update` | aggregator | `vflSamplesDecryptionRequest` | `dk_samples_sife`, `encrypted_samples_dimension` | `weights` |
+
+- `sample_batch_size` defaults to 64 and must be between 1 and the number of
+  rows. `learning_rate` goes to the aggregator.
+- Round results: `accuracy` is the batch accuracy before the update (in %),
+  plus `batch_loss` and `key_setup` (true when the round made new keys).
+- A service that fails replies with `training_error`, and the round fails.

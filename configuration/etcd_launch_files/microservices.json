@@ -12,6 +12,24 @@
     "invalidArchetypes": []
   },
   {
+    "name": "vfl-aggregator",
+    "label": "computeProvider",
+    "allowedOutputs": ["vfl-authority"],
+    "invalidArchetypes": []
+  },
+  {
+    "name": "vfl-authority",
+    "label": "computeProvider",
+    "allowedOutputs": ["vfl-party"],
+    "invalidArchetypes": []
+  },
+  {
+    "name": "vfl-party",
+    "label": "computeProvider",
+    "allowedOutputs": [],
+    "invalidArchetypes": []
+  },
+  {
     "name": "vfl-dp",
     "label": "computeProvider",
     "allowedOutputs": [],

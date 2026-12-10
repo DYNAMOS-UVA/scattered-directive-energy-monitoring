@@ -84,12 +84,22 @@ echo -e "\nPreparing PVC...\n"
 # NOTE: monitoring namespace (Prometheus/Grafana/Loki/Kepler/cadvisor) intentionally skipped here.
 
 echo -e "\nInstalling NGINX...\n"
-helm install -f ${core_chart}/ingress-values.yaml nginx oci://ghcr.io/nginxinc/charts/nginx-ingress -n ingress --version 0.18.0
+helm upgrade -i -f ${core_chart}/ingress-values.yaml nginx oci://ghcr.io/nginxinc/charts/nginx-ingress -n ingress --version 0.18.0
 
 echo -e "Installing DYNAMOS core...\n"
 helm upgrade -i -f ${core_chart}/values.yaml core ${core_chart} --set hostPath=${HOME}
 
 sleep 3
+
+# The orchestrator and its sidecar stop with a fatal error when etcd or
+# RabbitMQ is not ready yet. After that restart, the sidecar can keep a
+# closed gRPC stream and drop the first request. Wait for both first.
+echo -e "\nWaiting for etcd and RabbitMQ to be ready...\n"
+kubectl rollout status statefulset/etcd -n core --timeout=300s
+kubectl rollout status deployment/rabbitmq -n core --timeout=300s
+# RabbitMQ has no readiness probe, so the rollout is done before AMQP accepts
+# connections. Ask RabbitMQ itself until its listeners are up.
+timeout 300 bash -c 'until kubectl exec -n core deploy/rabbitmq -c rabbitmq -- rabbitmq-diagnostics -q check_port_connectivity &> /dev/null; do sleep 3; done'
 
 echo -e "\nInstalling orchestrator layer...\n"
 helm upgrade -i -f ${orchestrator_chart}/values.yaml orchestrator ${orchestrator_chart} --set dockerArtifactAccount=${DOCKERHUB_ACCOUNT} --set-string branchNameTag="${ORCHESTRATOR_IMAGE_TAG}"

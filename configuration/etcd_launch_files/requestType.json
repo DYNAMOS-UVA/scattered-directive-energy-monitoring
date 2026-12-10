@@ -7,6 +7,10 @@
     }
   },
   {
+    "name": "vflEncryptedTrainModelRequest",
+    "requiredServices": ["vfl-aggregator", "vfl-authority", "vfl-party"]
+  },
+  {
     "name": "vflTrainRequest",
     "requiredServices": ["vfl-train"]
   }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Jorrit05/DYNAMOS/pkg/lib"
 	pb "github.com/Jorrit05/DYNAMOS/pkg/proto"
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -40,6 +41,7 @@ type serverInstance struct {
 	pb.UnimplementedMicroserviceServer
 	consumerManager  *ConsumerManager
 	channel          *amqp.Channel
+	returns          *returnRouter // routes unroutable messages back to their send
 	conn             *amqp.Connection
 	routingKey       string
 	algorithmTimings algorithmTimings
@@ -56,6 +58,7 @@ func (s *serverInstance) InitRabbitMq(ctx context.Context, in *pb.InitRequest) (
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	s.returns = newReturnRouter(channel)
 
 	return &emptypb.Empty{}, nil
 }
@@ -96,10 +99,17 @@ func (s *serverInstance) DeleteQueue(ctx context.Context, in *pb.QueueInfo) (*em
 // It takes a ConsumeRequest and a stream (RabbitMQ_ConsumeServer) as input parameters.
 // Returns an error if there was an issue consuming the messages or handling them.
 func (s *serverInstance) Consume(in *pb.ConsumeRequest, stream pb.RabbitMQ_ConsumeServer) error {
+	// Each stream has its own consumer, cancelled when the stream ends. Without
+	// this, a closed stream keeps a consumer on the queue and RabbitMQ gives it
+	// some of the messages, which are then lost.
+	consumerTag := "sidecar-" + uuid.NewString()
+
+	// Messages are acknowledged after they were forwarded (see consumeLoop), so
+	// in.AutoAck is not used.
 	messages, err := s.channel.Consume(
 		in.QueueName, // queue
-		"",           // consumer
-		in.AutoAck,   // auto-ack
+		consumerTag,  // consumer
+		false,        // auto-ack
 		false,        // exclusive
 		false,        // no-local
 		false,        // no-wait
@@ -108,64 +118,75 @@ func (s *serverInstance) Consume(in *pb.ConsumeRequest, stream pb.RabbitMQ_Consu
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
+	defer func() {
+		if err := s.channel.Cancel(consumerTag, false); err != nil {
+			logger.Sugar().Debugf("Cancel consumer %s: %v", consumerTag, err)
+		}
+	}()
 
 	logger.Sugar().Infof("Started consuming from %s", in.QueueName)
 
-	for msg := range messages {
-		logger.Sugar().Debugw("switchin: ", "msg,Type", msg.Type, "Port:", port)
-		switch msg.Type {
-		case "validationResponse":
-			if err := s.handleValidationResponse(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling validation response: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "requestApproval":
-			if err := s.handleRequestApprovalResponse(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling requestApproval response: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "compositionRequest":
-			if err := s.handleCompositionRequestResponse(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling validation response: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "request":
-			if err := s.handleRequest(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling request: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "microserviceCommunication":
-			if err := s.handleMicroserviceCommunication(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling microserviceCommunication: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "policyUpdate":
-			if err := s.handlePolicyUpdate(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling policyUpdate: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "agreementUpdate":
-			if err := s.handleAgreementUpdate(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling agreementUpdate: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "sharedRulesUpdate":
-			if err := s.handleSharedRulesUpdate(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling sharedRulesUpdate: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		case "requestApprovalResponse":
-			if err := s.handleRequestApprovalToApiResponse(msg, stream); err != nil {
-				logger.Sugar().Errorf("Error handling requestApprovalResponse: %v", err)
-				return status.Error(codes.Internal, err.Error())
-			}
-		// Handle other message types...
-		default:
-			logger.Sugar().Errorf("Unknown message type: %s", msg.Type)
-			return status.Error(codes.Unknown, fmt.Sprintf("Unknown message type: %s", msg.Type))
+	err = consumeLoop(stream.Context(), messages, func(msg amqp.Delivery) error {
+		return s.forwardDelivery(msg, stream)
+	})
+	logger.Sugar().Infof("Stopped consuming from %s", in.QueueName)
+	return err
+}
+
+// forwardDelivery sends one RabbitMQ message to the main container.
+func (s *serverInstance) forwardDelivery(msg amqp.Delivery, stream pb.RabbitMQ_ConsumeServer) error {
+	logger.Sugar().Debugw("switchin: ", "msg,Type", msg.Type, "Port:", port)
+	switch msg.Type {
+	case "validationResponse":
+		if err := s.handleValidationResponse(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling validation response: %v", err)
+			return handlerError(err)
 		}
+	case "requestApproval":
+		if err := s.handleRequestApprovalResponse(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling requestApproval response: %v", err)
+			return handlerError(err)
+		}
+	case "compositionRequest":
+		if err := s.handleCompositionRequestResponse(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling validation response: %v", err)
+			return handlerError(err)
+		}
+	case "request":
+		if err := s.handleRequest(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling request: %v", err)
+			return handlerError(err)
+		}
+	case "microserviceCommunication":
+		if err := s.handleMicroserviceCommunication(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling microserviceCommunication: %v", err)
+			return handlerError(err)
+		}
+	case "policyUpdate":
+		if err := s.handlePolicyUpdate(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling policyUpdate: %v", err)
+			return handlerError(err)
+		}
+	case "agreementUpdate":
+		if err := s.handleAgreementUpdate(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling agreementUpdate: %v", err)
+			return handlerError(err)
+		}
+	case "sharedRulesUpdate":
+		if err := s.handleSharedRulesUpdate(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling sharedRulesUpdate: %v", err)
+			return handlerError(err)
+		}
+	case "requestApprovalResponse":
+		if err := s.handleRequestApprovalToApiResponse(msg, stream); err != nil {
+			logger.Sugar().Errorf("Error handling requestApprovalResponse: %v", err)
+			return handlerError(err)
+		}
+	// Handle other message types...
+	default:
+		logger.Sugar().Errorf("Unknown message type: %s", msg.Type)
+		return status.Error(codes.Unknown, fmt.Sprintf("Unknown message type: %s", msg.Type))
 	}
-	s.channel.Close()
 	return nil
 }
 

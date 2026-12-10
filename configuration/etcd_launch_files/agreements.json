@@ -4,7 +4,7 @@
     "relations": {
       "requestor": {
         "ID": "GUID",
-        "requestTypes": ["vflTrainModelRequest"],
+        "requestTypes": ["vflTrainModelRequest", "vflEncryptedTrainModelRequest"],
         "allowedArchetypes": ["computeToData"],
         "allowedComputeProviders": ["server"]
       }
@@ -17,7 +17,7 @@
     "relations": {
       "requestor": {
         "ID": "GUID",
-        "requestTypes": ["vflTrainRequest"],
+        "requestTypes": ["vflTrainRequest", "vflEncryptedTrainModelRequest"],
         "allowedArchetypes": ["computeToData"],
         "allowedComputeProviders": ["clientone"]
       }
@@ -30,7 +30,7 @@
     "relations": {
       "requestor": {
         "ID": "GUID",
-        "requestTypes": ["vflTrainRequest"],
+        "requestTypes": ["vflTrainRequest", "vflEncryptedTrainModelRequest"],
         "allowedArchetypes": ["computeToData"],
         "allowedComputeProviders": ["clienttwo"]
       }
@@ -43,12 +43,38 @@
     "relations": {
       "requestor": {
         "ID": "GUID",
-        "requestTypes": ["vflTrainRequest"],
+        "requestTypes": ["vflTrainRequest", "vflEncryptedTrainModelRequest"],
         "allowedArchetypes": ["computeToData"],
         "allowedComputeProviders": ["clientthree"]
       }
     },
     "computeProviders": ["clientthree"],
+    "archetypes": ["computeToData"]
+  },
+  {
+    "name": "aggregator",
+    "relations": {
+      "requestor": {
+        "ID": "GUID",
+        "requestTypes": ["vflEncryptedTrainModelRequest"],
+        "allowedArchetypes": ["computeToData"],
+        "allowedComputeProviders": ["aggregator"]
+      }
+    },
+    "computeProviders": ["aggregator"],
+    "archetypes": ["computeToData"]
+  },
+  {
+    "name": "authority",
+    "relations": {
+      "requestor": {
+        "ID": "GUID",
+        "requestTypes": ["vflEncryptedTrainModelRequest"],
+        "allowedArchetypes": ["computeToData"],
+        "allowedComputeProviders": ["authority"]
+      }
+    },
+    "computeProviders": ["authority"],
     "archetypes": ["computeToData"]
   }
 ]

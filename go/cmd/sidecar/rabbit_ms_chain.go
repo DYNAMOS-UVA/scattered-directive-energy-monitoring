@@ -67,6 +67,7 @@ func (s *serverInstance) InitRabbitForChain(ctx context.Context, in *pb.ChainReq
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	s.returns = newReturnRouter(channel)
 
 	go func() {
 

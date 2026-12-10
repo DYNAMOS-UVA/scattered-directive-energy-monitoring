@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -131,15 +132,18 @@ func (w *policyWatcher) stats() (events int, applied int, maxLag time.Duration) 
 // applyPolicyVerdict updates the clients of a running job from a verdict, using
 // the providers authorised at admission as the candidates. It returns a reason
 // when the job must stop: the server is mandatory and at least one client must remain.
-func applyPolicyVerdict(revoked map[string]bool, authorizedProviders map[string]string, clients map[string]string) string {
+func applyPolicyVerdict(revoked map[string]bool, authorizedProviders map[string]string, clients map[string]string, helpers []string) string {
 	for name := range authorizedProviders {
 		if strings.EqualFold(name, "server") && revoked[strings.ToLower(name)] {
 			return "the server is not authorized by policy"
 		}
+		if isHelper(helpers, name) && revoked[strings.ToLower(name)] {
+			return fmt.Sprintf("the %s is not authorized by policy", name)
+		}
 	}
 
 	for name, url := range authorizedProviders {
-		if strings.EqualFold(name, "server") || url == "" {
+		if strings.EqualFold(name, "server") || isHelper(helpers, name) || url == "" {
 			continue
 		}
 

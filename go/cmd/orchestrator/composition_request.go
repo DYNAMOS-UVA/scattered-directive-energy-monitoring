@@ -91,7 +91,7 @@ func startCompositionRequest(ctx context.Context, validationResponse *pb.Validat
 		var clients []lib.AgentDetails
 		var ttp lib.AgentDetails
 
-		if validationResponse.RequestType == "vflTrainModelRequest" {
+		if isVFLRequestType(validationResponse.RequestType) {
 			receivedClients, err := getClients(validationResponse)
 			clients = receivedClients
 
@@ -346,4 +346,11 @@ func chooseThirdParty(validationResponse *pb.ValidationResponse) (lib.AgentDetai
 	}
 
 	return agentData, nil
+}
+
+// isVFLRequestType tells if a request type is a VFL training job. A VFL job
+// runs on every authorized steward, so it needs no third party. The encrypted
+// type (fedEncrypt) starts other services, but is composed the same way.
+func isVFLRequestType(requestType string) bool {
+	return requestType == "vflTrainModelRequest" || requestType == "vflEncryptedTrainModelRequest"
 }

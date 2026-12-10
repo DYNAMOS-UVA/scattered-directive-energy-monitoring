@@ -101,16 +101,39 @@ def deserialise_array(string, hook=None):
     return dataArray
 
 
+def optional_field(request, name):
+    """Returns the field of the request data, or None when it is not sent."""
+    if name in request.data:
+        return request.data[name]
+    return None
+
+
 class VFLClient():
     def __init__(self, data, learning_rate=0.01, model_state=None, optimiser_state=None):
         self.feature_names = list(data.columns)
+        # The scaler is fitted on all rows, so a batch is scaled like the full set.
         self.scaler = StandardScaler()
         self.data = torch.tensor(self.scaler.fit_transform(data)).float()
+        self.batch = self.data
         self.model = ClientModel(data.shape[1])
         if model_state is not None:
             self.model.load_state_dict(model_state)
 
         self.optimiser = None
+        self.embedding = None
+
+        # Overlap-FedBCD runs local steps in the background while the next
+        # round's forward pass runs, so every use of the model takes the lock.
+        self.lock = threading.Lock()
+        self.update_thread = None
+        self.update_error = None
+
+    def select_rows(self, indexes=None):
+        """Uses the rows the server sampled (FedBCD), or all rows (baseline)."""
+        if indexes is None:
+            self.batch = self.data
+        else:
+            self.batch = self.data[torch.tensor(indexes, dtype=torch.long)]
 
     def create_optimiser(self, learning_rate):
         if self.optimiser is None:
@@ -118,19 +141,70 @@ class VFLClient():
                 self.model.parameters(), lr=learning_rate)
 
     def train_model(self):
-        self.embedding = self.model(self.data)
-        return serialise_array(self.embedding.detach().numpy())
+        with self.lock:
+            self.embedding = self.model(self.batch)
+            return serialise_array(self.embedding.detach().numpy())
 
-    def gradient_descent(self, gradients):
+    def gradient_descent(self, gradients, steps=1, batch=None):
+        """Runs `steps` local steps with the same server gradients.
+
+        Baseline uses one step. FedBCD uses Q steps: the model changes after each
+        step, so steps after the first compute the embedding again. With a batch
+        (overlap-FedBCD) every step computes it again, because the model can have
+        changed since that round's forward pass.
+        """
         if self.optimiser is None:
             raise RuntimeError("Optimiser is not defined.")
 
-        self.model.zero_grad()
-        self.embedding.backward(torch.from_numpy(gradients.copy()))
-        self.optimiser.step()
+        gradients = torch.from_numpy(gradients.copy())
+        for _ in range(steps):
+            with self.lock:
+                if batch is None:
+                    # The embedding of train_model is still valid for the first step.
+                    embedding, self.embedding = self.embedding, None
+                    if embedding is None:
+                        embedding = self.model(self.batch)
+                else:
+                    embedding = self.model(batch)
+                self.model.zero_grad()
+                embedding.backward(gradients)
+                self.optimiser.step()
+
+    def start_gradient_descent(self, gradients, steps):
+        """Runs the local steps in the background, after the previous ones.
+
+        The steps keep this round's batch: the next round's forward pass can
+        select other rows while they run.
+        """
+        self.wait_for_update()
+        batch = self.batch
+
+        def run():
+            try:
+                self.gradient_descent(gradients, steps, batch)
+            except Exception as e:
+                logger.error(f"Background gradient update failed: {e}")
+                self.update_error = str(e)
+
+        self.update_thread = threading.Thread(target=run)
+        self.update_thread.start()
+
+    def wait_for_update(self):
+        """Waits for the background steps. Raises when they failed, so the next
+        reply reports the error."""
+        if self.update_thread is not None:
+            self.update_thread.join()
+            self.update_thread = None
+            # The steps changed the model after the last forward pass.
+            self.embedding = None
+        error, self.update_error = self.update_error, None
+        if error is not None:
+            raise RuntimeError(f"background gradient update failed: {error}")
 
     def export(self):
-        model = export_model(self.model, "client_linear_v1")
+        self.wait_for_update()
+        with self.lock:
+            model = export_model(self.model, "client_linear_v1")
         model["feature_names"] = self.feature_names
         model["scaler"] = export_scaler(self.scaler)
         return model
@@ -192,6 +266,9 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                 logger.info("Received a vflTrainRequest.")
 
                 try:
+                    indexes = optional_field(request, "sample_batch_indexes")
+                    vfl_client.select_rows(
+                        None if indexes is None else deserialise_array(indexes.string_value))
                     embeddings = vfl_client.train_model()
                     data = Struct()
                     data.update({"embeddings":  embeddings})
@@ -215,9 +292,18 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                     logger.info(msComm.data)
                     gradients = None
 
+                steps = optional_field(request, "communication_frequency")
+                steps = 1 if steps is None else max(1, int(steps.number_value))
+                in_background = optional_field(request, "async_update")
+                in_background = in_background is not None and in_background.bool_value
+
                 data = Struct()
                 try:
-                    vfl_client.gradient_descent(gradients)
+                    if in_background:
+                        vfl_client.start_gradient_descent(gradients, steps)
+                    else:
+                        vfl_client.wait_for_update()
+                        vfl_client.gradient_descent(gradients, steps)
                 except Exception as e:
                     logger.error(f"Gradient update failed: {e}")
                     data.update({"training_error": str(e)})
@@ -236,6 +322,10 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
             elif request.type == "vflShutdownRequest":
                 logger.info(
                     "Received vflShutdownRequest, shutting down service.")
+                try:
+                    vfl_client.wait_for_update()
+                except Exception as e:
+                    logger.error(f"Shutdown after a failed update: {e}")
                 # Forward so the chain replies instead of the agent waiting for its timeout
                 ms_config.next_client.ms_comm.send_data(
                     msComm, msComm.data, {})

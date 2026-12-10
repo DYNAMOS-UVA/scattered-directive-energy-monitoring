@@ -1,0 +1,37 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// DYNAMOS Policy Enforcer — Agreement: authority (VFL)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Layer 2b — Per-steward agreement for the key authority of encrypted VFL (fedEncrypt). It makes the
+// encryption keys and the decryption keys.
+// Stored in etcd at /policyEnforcer/eflintModels/authority.
+//
+// Requires (loaded by the policy enforcer in this order):
+//   1. 01_interface_policy.eflint  (embedded with the enforcer binary)
+//   2. 02_agreement_rules.eflint   (etcd /policyEnforcer/eflintRules/shared)
+//   3. this file                   (etcd /policyEnforcer/eflintModels/authority)
+//   4. Layer-3 request facts       (generated per request)
+//
+// This steward holds no data, so the relation allows no dataset. It takes part
+// only in vflEncryptedTrainModelRequest jobs.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Type instances referenced by this agreement.
++data-steward("authority").
++archetype("computeToData").
++compute-provider("authority").
++request-type("vflEncryptedTrainModelRequest").
+
++agreement("authority").
+
+// Archetypes supported at the agreement level.
++steward-supports-archetype("authority", "computeToData").
+
+// Compute providers accepted by authority.
++steward-supports-compute-provider("authority", "authority").
+
+// ── Relation: requestor ─────────────────────────
++has-relation("requestor", "authority").
++relation-allows-request-type("requestor", "authority", "vflEncryptedTrainModelRequest").
++relation-allows-archetype("requestor", "authority", "computeToData").
++relation-allows-compute-provider("requestor", "authority", "authority").

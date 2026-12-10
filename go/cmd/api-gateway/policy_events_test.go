@@ -78,14 +78,14 @@ func TestApplyPolicyVerdict(t *testing.T) {
 	t.Run("client dropped and reintroduced", func(t *testing.T) {
 		authorized, clients := testProviders()
 
-		if reason := applyPolicyVerdict(map[string]bool{"clientone": true}, authorized, clients); reason != "" {
+		if reason := applyPolicyVerdict(map[string]bool{"clientone": true}, authorized, clients, nil); reason != "" {
 			t.Fatalf("unexpected stop: %s", reason)
 		}
 		if _, ok := clients["clientone"]; ok || len(clients) != 1 {
 			t.Fatalf("clientone should be dropped, got %v", clients)
 		}
 
-		if reason := applyPolicyVerdict(map[string]bool{"clientone": false}, authorized, clients); reason != "" {
+		if reason := applyPolicyVerdict(map[string]bool{"clientone": false}, authorized, clients, nil); reason != "" {
 			t.Fatalf("unexpected stop: %s", reason)
 		}
 		if clients["clientone"] != "c1" || len(clients) != 2 {
@@ -96,7 +96,7 @@ func TestApplyPolicyVerdict(t *testing.T) {
 	t.Run("server revoked stops the job", func(t *testing.T) {
 		authorized, clients := testProviders()
 
-		if reason := applyPolicyVerdict(map[string]bool{"server": true}, authorized, clients); reason == "" {
+		if reason := applyPolicyVerdict(map[string]bool{"server": true}, authorized, clients, nil); reason == "" {
 			t.Fatal("expected the job to stop")
 		}
 	})
@@ -104,7 +104,7 @@ func TestApplyPolicyVerdict(t *testing.T) {
 	t.Run("last client revoked stops the job", func(t *testing.T) {
 		authorized, clients := testProviders()
 
-		if reason := applyPolicyVerdict(map[string]bool{"clientone": true, "clienttwo": true}, authorized, clients); reason == "" {
+		if reason := applyPolicyVerdict(map[string]bool{"clientone": true, "clienttwo": true}, authorized, clients, nil); reason == "" {
 			t.Fatal("expected the job to stop")
 		}
 	})
@@ -112,7 +112,7 @@ func TestApplyPolicyVerdict(t *testing.T) {
 	t.Run("providers outside the admitted set are not added", func(t *testing.T) {
 		authorized, clients := testProviders()
 
-		applyPolicyVerdict(map[string]bool{"clientthree": false}, authorized, clients)
+		applyPolicyVerdict(map[string]bool{"clientthree": false}, authorized, clients, nil)
 		if _, ok := clients["clientthree"]; ok {
 			t.Fatalf("clientthree was never admitted, got %v", clients)
 		}

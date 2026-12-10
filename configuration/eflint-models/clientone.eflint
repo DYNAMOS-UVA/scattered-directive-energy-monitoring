@@ -23,6 +23,7 @@
 +dataset("clientoneData").
 +request-type("vflTrainModelRequest").
 +request-type("vflTrainRequest").
++request-type("vflEncryptedTrainModelRequest").
 
 +agreement("clientone").
 
@@ -36,6 +37,7 @@
 +has-relation("requestor", "clientone").
 +relation-allows-request-type("requestor", "clientone", "vflTrainModelRequest").
 +relation-allows-request-type("requestor", "clientone", "vflTrainRequest").
++relation-allows-request-type("requestor", "clientone", "vflEncryptedTrainModelRequest").
 +relation-allows-dataset("requestor", "clientone", "clientoneData").
 +relation-allows-archetype("requestor", "clientone", "computeToData").
 +relation-allows-compute-provider("requestor", "clientone", "clientone").

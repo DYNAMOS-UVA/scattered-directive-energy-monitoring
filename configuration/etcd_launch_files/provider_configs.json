@@ -33,5 +33,15 @@
         "name": "clientthree",
         "validationStrategy": "eflint",
         "agreementLocation": "/app/eflint-models/clientthree.eflint"
+    },
+    {
+        "name": "aggregator",
+        "validationStrategy": "eflint",
+        "agreementLocation": "/app/eflint-models/aggregator.eflint"
+    },
+    {
+        "name": "authority",
+        "validationStrategy": "eflint",
+        "agreementLocation": "/app/eflint-models/authority.eflint"
     }
 ]

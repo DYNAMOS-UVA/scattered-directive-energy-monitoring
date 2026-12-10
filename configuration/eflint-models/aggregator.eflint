@@ -1,0 +1,37 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// DYNAMOS Policy Enforcer — Agreement: aggregator (VFL)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Layer 2b — Per-steward agreement for the aggregator of encrypted VFL (fedEncrypt). It decrypts the
+// aggregated results and keeps the model weights.
+// Stored in etcd at /policyEnforcer/eflintModels/aggregator.
+//
+// Requires (loaded by the policy enforcer in this order):
+//   1. 01_interface_policy.eflint  (embedded with the enforcer binary)
+//   2. 02_agreement_rules.eflint   (etcd /policyEnforcer/eflintRules/shared)
+//   3. this file                   (etcd /policyEnforcer/eflintModels/aggregator)
+//   4. Layer-3 request facts       (generated per request)
+//
+// This steward holds no data, so the relation allows no dataset. It takes part
+// only in vflEncryptedTrainModelRequest jobs.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Type instances referenced by this agreement.
++data-steward("aggregator").
++archetype("computeToData").
++compute-provider("aggregator").
++request-type("vflEncryptedTrainModelRequest").
+
++agreement("aggregator").
+
+// Archetypes supported at the agreement level.
++steward-supports-archetype("aggregator", "computeToData").
+
+// Compute providers accepted by aggregator.
++steward-supports-compute-provider("aggregator", "aggregator").
+
+// ── Relation: requestor ─────────────────────────
++has-relation("requestor", "aggregator").
++relation-allows-request-type("requestor", "aggregator", "vflEncryptedTrainModelRequest").
++relation-allows-archetype("requestor", "aggregator", "computeToData").
++relation-allows-compute-provider("requestor", "aggregator", "aggregator").

@@ -5,9 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +112,20 @@ func requestHandler() http.HandlerFunc {
 			return
 		}
 
+		// A VFL request must select a known method before the job is accepted.
+		var vflJob vflMethod
+		if apiReqApproval.Type == vflTrainModelRequestType {
+			method, err := vflMethodFromRequest(dataRequestInterface)
+			vflJob = method
+			if err != nil {
+				logger.Sugar().Errorf("Rejecting VFL request: %v", err)
+				respBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write(respBytes)
+				return
+			}
+		}
+
 		dataRequestOptions := &api.DataRequestOptions{}
 		dataRequestOptions.Options = make(map[string]bool)
 		if err := json.Unmarshal(apiReqApproval.DataRequest, &dataRequestOptions); err != nil {
@@ -149,6 +162,13 @@ func requestHandler() http.HandlerFunc {
 			DataProviders:    apiReqApproval.DataProviders,
 			DestinationQueue: "policyEnforcer-in",
 			Options:          dataRequestOptions.Options,
+		}
+
+		// The method's request type selects the services of the job, and its
+		// helper stewards take part without being listed by the user.
+		if vflJob != nil {
+			protoRequest.Type = vflJob.requestType()
+			protoRequest.DataProviders = withHelpers(apiReqApproval.DataProviders, vflJob.helpers())
 		}
 
 		respBytes, _ := json.Marshal(resp)
@@ -215,8 +235,12 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 
 		var response []byte
 
-		if apiReqApproval.Type == "vflTrainModelRequest" {
-			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders); !admitted {
+		if apiReqApproval.Type == vflTrainModelRequestType {
+			var helpers []string
+			if method, err := vflMethodFromRequest(dataRequestInterface); err == nil {
+				helpers = method.helpers()
+			}
+			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders, helpers); !admitted {
 				logger.Sugar().Errorf("VFL request rejected: %s", reason)
 				rejectTrainingRequest(requestID)
 				return
@@ -249,277 +273,49 @@ func startTraining(protoRequest *pb.RequestApproval, dataRequestInterface map[st
 
 }
 
-// runVFLTrainingRound runs one VFL round and returns the recorded phases
-// (client_forward, server_aggregate, client_update), including partial ones on error.
-// With dp set, a client response only counts if the vfl-dp stage noised it, and the
-// stage's per-client report is returned.
-func runVFLTrainingRound(dataRequest map[string]any, clients map[string]string, serverAuth string, serverUrl string, learning_rate float64, trainingBacktrack int64, dp *dpConfig) (float64, []*phaseRecorder, map[string]dpClientReport, error) {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	responses := map[string]string{}
-	dpReports := map[string]dpClientReport{}
-	var phases []*phaseRecorder
-
-	forward := startPhase("client_forward")
-	phases = append(phases, forward)
-	defer forward.finish()
-
-	// Fixed client order: embedding i and gradient i must belong to the same client,
-	// and each client must keep its column slot across rounds and resizes.
-	clientOrder := make([]string, 0, len(clients))
-	for auth := range clients {
-		clientOrder = append(clientOrder, auth)
-	}
-	sort.Strings(clientOrder)
-
-	for auth, url := range clients {
-
-		logger.Sugar().Info("Sending training request to client: ", auth, " at url: ", url)
-
-		wg.Add(1)
-		target := strings.ToLower(auth)
-
-		ips, err := net.LookupIP(url)
-		if err == nil && len(ips) != 0 {
-			url = ips[0].String()
-		}
-
-		endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", url, target)
-
-		dataRequest["type"] = "vflTrainRequest"
-		if dp != nil {
-			dataRequest["data"] = dp.requestData()
-		}
-
-		dataRequestJson, err := json.Marshal(dataRequest)
-		if err != nil {
-			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, nil, err
-		}
-
-		go func(tgt string) {
-			responseData, err := forward.send(tgt, endpoint, dataRequestJson)
-
-			if err != nil {
-				logger.Sugar().Errorf("Error sending data from client:", auth, "| Error: ", "%v", err)
-			} else {
-				responseJson := &pb.MicroserviceCommunication{}
-				err = json.Unmarshal([]byte(responseData), responseJson)
-
-				if err != nil {
-					logger.Sugar().Error("Unmarshalling response did not go well: ", err)
-					wg.Done()
-					return
-				}
-
-				var report dpClientReport
-				dpApplied := true
-				if dp != nil {
-					report, err = parseDPReport(responseJson.Metadata)
-					if err != nil {
-						logger.Sugar().Errorf("Rejecting response from client %s, differential privacy not applied: %v", tgt, err)
-						dpApplied = false
-					}
-				}
-
-				dataJson := responseJson.GetData().AsMap()
-				embeddings, ok := dataJson["embeddings"].(string)
-
-				if !ok || embeddings == "" {
-					logger.Sugar().Error("No embeddings found in the return data.")
-					dpApplied = false
-				}
-
-				logger.Sugar().Info("Received training response from client: ", auth, " at url: ", url)
-
-				if dpApplied {
-					mu.Lock()
-					responses[tgt] = embeddings
-					if dp != nil {
-						dpReports[tgt] = report
-					}
-					mu.Unlock()
-				}
-			}
-
-			wg.Done()
-		}(target)
-	}
-
-	wg.Wait()
-	forward.finish()
-
-	if len(responses) != len(clients) {
-		logger.Sugar().Errorf("Expected %d responses, but got %d", len(clients), len(responses))
-
-		return 0., phases, dpReports, fmt.Errorf("One or more clients failed to respond during training round")
-	}
-
-	aggregate := startPhase("server_aggregate")
-	phases = append(phases, aggregate)
-	defer aggregate.finish()
-
-	target := strings.ToLower(serverAuth)
-	logger.Sugar().Info("Sending training request to server: ", target, " at url: ", serverUrl)
-
-	endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", serverUrl, target)
-
-	dataRequest["type"] = "vflAggregateRequest"
-
-	// note: changed this to be dynamic based on the clients available
-	// dataRequest["data"] = map[string]any{
-	// 	"embeddings": []string{responses["clientone"], responses["clienttwo"], responses["clientthree"]},
-	// }
-	// Collect embeddings from all clients
-	embeddingList := []string{}
-	for _, approved_client := range clientOrder {
-		if emb, ok := responses[strings.ToLower(approved_client)]; ok {
-			embeddingList = append(embeddingList, emb)
-		}
-	}
-
-	// Prepare data for aggregation
-	dataRequest["type"] = "vflAggregateRequest"
-	dataRequest["data"] = map[string]any{
-		"embeddings":        embeddingList,
-		"trainingBacktrack": trainingBacktrack,
-	}
-
-	dataRequestJson, err := json.Marshal(dataRequest)
-	if err != nil {
-		logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-		return 0., phases, dpReports, err
-	}
-
-	responseData, aggregateErr := aggregate.send(target, endpoint, dataRequestJson)
-	if aggregateErr != nil {
-		logger.Sugar().Errorf("Error sending data to the server, %v", aggregateErr)
-		return 0., phases, dpReports, aggregateErr
-	}
-
-	serverResponse := &pb.MicroserviceCommunication{}
-	err = json.Unmarshal([]byte(responseData), serverResponse)
-
-	if err != nil {
-		logger.Sugar().Error("Unmarshalling response did not go well: ", err)
-		return 0., phases, dpReports, err
-	}
-
-	serverData := serverResponse.GetData().AsMap()
-	if message, ok := serverData["training_error"].(string); ok {
-		return 0., phases, dpReports, fmt.Errorf("server training failed: %s", message)
-	}
-	accuracy, ok := serverData["accuracy"].(float64)
-	if !ok {
-		return 0., phases, dpReports, fmt.Errorf("server returned no accuracy")
-	}
-	gradientList, ok := serverData["gradients"].([]any)
-	if !ok {
-		return accuracy, phases, dpReports, fmt.Errorf("server returned no gradients")
-	}
-
-	gradients := []string{}
-	for _, val := range gradientList {
-		gradient, ok := val.(string)
-		if !ok || gradient == "" {
-			return accuracy, phases, dpReports, fmt.Errorf("server returned an invalid gradient")
-		}
-		gradients = append(gradients, gradient)
-	}
-
-	aggregate.finish()
-
-	if len(gradients) != len(clientOrder) {
-		return accuracy, phases, dpReports, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
-	}
-
-	update := startPhase("client_update")
-	phases = append(phases, update)
-	defer update.finish()
-
-	var updateError error
-	for index, auth := range clientOrder {
-		url := clients[auth]
-		wg.Add(1)
-		target := strings.ToLower(auth)
-		endpoint := fmt.Sprintf("http://%s:8080/agent/v1/vflTrainRequest/%s", url, target)
-
-		dataRequest["type"] = "vflGradientDescentRequest"
-		dataRequest["data"] = map[string]any{
-			"gradients":     gradients[index],
-			"learning_rate": learning_rate,
-		}
-
-		logger.Sugar().Info("Sending gradient descent request to client: ", auth, " at url: ", url)
-
-		dataRequestJson, err := json.Marshal(dataRequest)
-		if err != nil {
-			logger.Sugar().Errorf("Error marshalling combined data: %v", err)
-			return 0., phases, dpReports, err
-		}
-
-		go func(auth, target, endpoint string, requestJSON []byte) {
-			response, err := update.send(target, endpoint, requestJSON)
-			if err != nil {
-				logger.Sugar().Error("Error sending data from client:", auth, " | Error: ", err, ", received: ", response)
-			} else {
-				var decoded struct {
-					Data *struct {
-						Error string `json:"training_error"`
-					} `json:"data"`
-				}
-				if err = json.Unmarshal([]byte(response), &decoded); err == nil {
-					if decoded.Data == nil {
-						err = fmt.Errorf("client update returned no data")
-					} else if decoded.Data.Error != "" {
-						err = fmt.Errorf("client update failed: %s", decoded.Data.Error)
-					}
-				}
-			}
-			if err != nil {
-				mu.Lock()
-				updateError = fmt.Errorf("%s: %w", auth, err)
-				mu.Unlock()
-			}
-
-			logger.Sugar().Info("Received gradient descent response from client: ", auth, " at url: ", url)
-
-			wg.Done()
-		}(auth, target, endpoint, dataRequestJson)
-	}
-
-	wg.Wait()
-	update.finish()
-
-	if updateError != nil {
-		return accuracy, phases, dpReports, updateError
-	}
-	return accuracy, phases, dpReports, nil
-}
-
 // vflPolicyAdmits applies the VFL admission rule to the providers the policy
-// enforcer authorised: the server is mandatory and at least one client must
-// remain. Returns a reason when the request is not admissible.
-func vflPolicyAdmits(authorizedProviders map[string]string) (bool, string) {
+// enforcer authorised: the server and every helper of the method are
+// mandatory, and at least one client must remain. Returns a reason when the
+// request is not admissible.
+func vflPolicyAdmits(authorizedProviders map[string]string, helpers []string) (bool, string) {
 	serverAuthorized := false
 	clientCount := 0
+	authorizedHelpers := map[string]bool{}
 
 	for name := range authorizedProviders {
-		if strings.ToLower(name) == "server" {
+		switch {
+		case strings.ToLower(name) == "server":
 			serverAuthorized = true
-			continue
+		case isHelper(helpers, name):
+			authorizedHelpers[strings.ToLower(name)] = true
+		default:
+			clientCount++
 		}
-		clientCount++
 	}
 
-	switch {
-	case !serverAuthorized:
+	if !serverAuthorized {
 		return false, "the server is not authorized by policy"
-	case clientCount == 0:
-		return false, "no clients are authorized by policy"
-	default:
-		return true, ""
 	}
+	for _, helper := range helpers {
+		if !authorizedHelpers[strings.ToLower(helper)] {
+			return false, fmt.Sprintf("the %s is not authorized by policy", helper)
+		}
+	}
+	if clientCount == 0 {
+		return false, "no clients are authorized by policy"
+	}
+	return true, ""
+}
+
+// withHelpers adds the helper stewards that are missing from the providers.
+func withHelpers(dataProviders []string, helpers []string) []string {
+	providers := slices.Clone(dataProviders)
+	for _, helper := range helpers {
+		if !slices.ContainsFunc(providers, func(name string) bool { return strings.EqualFold(name, helper) }) {
+			providers = append(providers, helper)
+		}
+	}
+	return providers
 }
 
 // rejectTrainingRequest marks a request failed before training started and frees
@@ -545,9 +341,9 @@ func rejectTrainingRequest(requestID string, reason ...string) {
 // reverifyVFLPolicy asks the policy enforcer whether a running VFL job may
 // continue. Each call re-runs the full approval path, including a new job
 // composition in the orchestrator, which is why checks are spaced out.
-func reverifyVFLPolicy(ctx context.Context, user *pb.User, dataProviders []string) (*pb.RequestApprovalResponse, error) {
+func reverifyVFLPolicy(ctx context.Context, requestType string, user *pb.User, dataProviders []string) (*pb.RequestApprovalResponse, error) {
 	protoRequest := &pb.RequestApproval{
-		Type:             "vflTrainModelRequest",
+		Type:             requestType,
 		User:             user,
 		DataProviders:    dataProviders,
 		DestinationQueue: "policyEnforcer-in",
@@ -588,7 +384,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	var finalAccuracy float64
 	var wg sync.WaitGroup
 
-	var cycles int64 = 10
+	var cycles int64 = defaultCycles
 	var learning_rate float64 = 0.05
 	var policy_removal int64 = -1
 	var policy_reintroduction int64 = -1
@@ -654,7 +450,16 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		logger.Sugar().Debug("policy_removal round: ", policy_removal, ", policy_reintroduction round: ", policy_reintroduction, ", policy_check_interval: ", policyCheckInterval)
 	}
 
-	dp, err := parseDPConfig(dataRequest, data, cycles)
+	// requestHandler already checked the method, so an error here is unexpected.
+	method, err := vflMethodFromRequest(dataRequest)
+	if err != nil {
+		logger.Sugar().Errorf("Rejecting request: %v", err)
+		rejectTrainingRequest(requestID)
+		return []byte{}
+	}
+
+	// Clients release embeddings once per round, so the privacy budget is split over the rounds.
+	dp, err := parseDPConfig(dataRequest, data, method.rounds(cycles))
 	if err != nil {
 		logger.Sugar().Errorf("Rejecting request, invalid differential privacy settings: %v", err)
 		rejectTrainingRequest(requestID)
@@ -662,11 +467,15 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	}
 
 	metadata := map[string]any{
+		"vfl_method":            method.name(),
 		"total_rounds":          cycles,
 		"policy_removal":        policy_removal,
 		"training_backtrack":    trainingBacktrack,
 		"policy_reintroduction": policy_reintroduction,
 		"policy_check_interval": policyCheckInterval,
+	}
+	for key, value := range method.metadata(cycles) {
+		metadata[key] = value
 	}
 	dpLatest := map[string]dpClientReport{}
 	if dp != nil {
@@ -679,11 +488,15 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	trainingFailed := false
 	completedRounds := 0
 
+	helpers := map[string]string{}
 	for auth, url := range authorizedProviders {
-		if strings.ToLower(auth) == "server" {
+		switch {
+		case strings.ToLower(auth) == "server":
 			serverUrl = url
 			serverAuth = auth
-		} else if url != "" {
+		case isHelper(method.helpers(), auth):
+			helpers[strings.ToLower(auth)] = url
+		case url != "":
 			clients[auth] = url
 		}
 
@@ -705,6 +518,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		logger.Sugar().Info("Did not retrieve User from dataRequest, cannot dynamically verify each training round.")
 		user = &pb.User{}
 	}
+
+	stewardPolicy := startPolicyChange(policyChangeSteward, user.UserName)
+	defer stewardPolicy.finish()
 
 	var noPing atomic.Bool
 	var dpStageMissing atomic.Bool
@@ -754,8 +570,10 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		trainingFailed = true
 	}
 
-	logger.Sugar().Info("Running VFL for ", cycles, " rounds")
-	for round := range cycles {
+	totalRounds := method.rounds(cycles)
+
+	logger.Sugar().Info("Running VFL (", method.name(), ") for ", totalRounds, " rounds")
+	for round := range totalRounds {
 		if trainingFailed {
 			break
 		}
@@ -767,54 +585,15 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		numClients := -1          // default value in case of error
 		metadata_accuracy := -1.0 // default value in case of error
 
-		// TODO: Implement policy change request
-		if policy_removal == round {
-			logger.Sugar().Info("Sending in the policy change request, removing client 3 from the agreement.")
-			logger.Sugar().Info("TODO: Policy change request not yet implemented.")
-
-			policyUpdate := &pb.RequestApproval{
-				Type:             "policyRemoval",
-				User:             user,
-				DestinationQueue: "policyEnforcer-in",
-			}
-
-			// Create a channel to receive the response
-			responseChan := make(chan validation)
-
-			requestApprovalMutex.Lock()
-			requestApprovalMap[policyUpdate.User.Id] = responseChan
-			requestApprovalMutex.Unlock()
-
-			logger.Sugar().Info("- Sending policy removal request")
-			_, err = c.SendRequestApproval(ctx, policyUpdate)
-			if err != nil {
-				logger.Sugar().Warnf("error in sending/receiving policy removal: %v", err)
-			}
+		// A removal or reintroduction round changes the steward's agreement for
+		// real, in the background. The verdict comes back as a policyUpdate event,
+		// which the watcher below applies at a later round boundary.
+		if isPolicyEventRound(method, policy_removal, round) {
+			stewardPolicy.requestRemoval()
 		}
 
-		// TODO: Implement policy change request
-		if policy_reintroduction == round {
-			logger.Sugar().Info("Sending in the policy change request, reintroducing client 3 to the agreement.")
-			logger.Sugar().Info("TODO: Policy change request not yet implemented. (values are hardcoded)")
-
-			policyUpdate := &pb.RequestApproval{
-				Type:             "policyReintroduction",
-				User:             user,
-				DestinationQueue: "policyEnforcer-in",
-			}
-
-			// Create a channel to receive the response
-			responseChan := make(chan validation)
-
-			requestApprovalMutex.Lock()
-			requestApprovalMap[policyUpdate.User.Id] = responseChan
-			requestApprovalMutex.Unlock()
-
-			logger.Sugar().Info("- Sending policy reintroduction request")
-			_, err = c.SendRequestApproval(ctx, policyUpdate)
-			if err != nil {
-				logger.Sugar().Warnf("error in sending/receiving policy reintroduction: %v", err)
-			}
+		if isPolicyEventRound(method, policy_reintroduction, round) {
+			stewardPolicy.requestRestore()
 		}
 
 		// The initial approval already covered round 0. Verdicts forwarded by the
@@ -823,7 +602,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			if revoked, ok := policyWatch.takeRevoked(); ok {
 				logger.Sugar().Infof("- Applying policy update before round %d", round)
 
-				if stopReason := applyPolicyVerdict(revoked, authorizedProviders, clients); stopReason != "" {
+				if stopReason := applyPolicyVerdict(revoked, authorizedProviders, clients, method.helpers()); stopReason != "" {
 					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
 					logger.Sugar().Infof("   Stopping training before round %d: %s", round, stopReason)
 					logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
@@ -840,7 +619,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			logger.Sugar().Infof("- Policy check before round %d (every %d rounds)", round, policyCheckInterval)
 
 			policyCheckStart := time.Now()
-			msg, err := reverifyVFLPolicy(ctx, user, dataProviders)
+			msg, err := reverifyVFLPolicy(ctx, method.requestType(), user, dataProviders)
 			policyCheckDuration = time.Since(policyCheckStart)
 			timingTotals.policyChecks += policyCheckDuration
 			timingTotals.policyCheckCount++
@@ -862,7 +641,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 				break
 			}
 
-			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders); !admitted {
+			if admitted, reason := vflPolicyAdmits(msg.AuthorizedProviders, method.helpers()); !admitted {
 				logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
 				logger.Sugar().Infof("   Stopping training before round %d: %s", round, reason)
 				logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
@@ -880,7 +659,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 				}
 			}
 			for auth_provider, url := range authorizedProviders {
-				if strings.ToLower(auth_provider) == "server" {
+				if strings.ToLower(auth_provider) == "server" || isHelper(method.helpers(), auth_provider) {
 					continue
 				}
 				if _, ok := msg.AuthorizedProviders[auth_provider]; ok {
@@ -896,7 +675,19 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		numClients = len(clients)
 
 		logger.Sugar().Info("- Sending training request")
-		accuracy, phases, dpReports, err := runVFLTrainingRound(dataRequest, clients, serverAuth, serverUrl, learning_rate, trainingBacktrack, dp)
+		roundResult, err := method.runRound(vflRound{
+			index:             round,
+			last:              round == totalRounds-1,
+			dataRequest:       dataRequest,
+			clients:           clients,
+			helpers:           helpers,
+			serverAuth:        serverAuth,
+			serverUrl:         serverUrl,
+			learningRate:      learning_rate,
+			trainingBacktrack: trainingBacktrack,
+			dp:                dp,
+		})
+		accuracy, phases, dpReports := roundResult.accuracy, roundResult.phases, roundResult.dpReports
 		roundDuration := time.Since(roundStart)
 		logger.Sugar().Info("- Intermediate accuracy achieved: ", accuracy, " for round ", round)
 		finalAccuracy = accuracy
@@ -916,6 +707,9 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 			"accuracy":    metadata_accuracy,
 			"clients":     numClients,
 			"timing":      roundTiming(roundDuration, policyCheckDuration, phases, timingTotals),
+		}
+		for key, value := range roundResult.extra {
+			result[key] = value
 		}
 		if dp != nil {
 			for client, report := range dpReports {

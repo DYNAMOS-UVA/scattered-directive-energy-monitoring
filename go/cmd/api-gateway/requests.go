@@ -35,6 +35,7 @@ type TrainingRequestData struct {
 	Status   string
 	Results  []map[string]any
 	Metadata map[string]any
+	Models   *exportedModels
 	// add more fields as needed
 }
 
@@ -55,6 +56,9 @@ func getTrainingStatusHandler() http.HandlerFunc {
 			"status":     reqData.Status,
 			"metadata":   reqData.Metadata,
 			"results":    reqData.Results,
+		}
+		if reqData.Models != nil {
+			resp["models"] = reqData.Models
 		}
 		respBytes, _ := json.MarshalIndent(resp, "", "    ")
 		w.WriteHeader(http.StatusOK)
@@ -281,11 +285,14 @@ func vflPolicyAdmits(authorizedProviders map[string]string) (bool, string) {
 
 // rejectTrainingRequest marks a request failed before training started and frees
 // the single active-job slot, which runVFLTraining would otherwise release.
-func rejectTrainingRequest(requestID string) {
+func rejectTrainingRequest(requestID string, reason ...string) {
 	v, ok := trainingRequests.Load(requestID)
 	if ok {
 		reqData := v.(TrainingRequestData)
 		reqData.Status = StatusFailed
+		if len(reason) > 0 {
+			reqData.Metadata = map[string]any{"stop_reason": reason[0]}
+		}
 		trainingRequests.Store(requestID, reqData)
 	} else {
 		logger.Sugar().Error("Could not find the training request to update status.")
@@ -352,15 +359,31 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	var dataProviders []string = []string{}
 
 	var trainingBacktrack int64 = 0 // Default value
+	exportModels := false
 
 	data, ok := dataRequest["data"].(map[string]any)
 	logger.Sugar().Info("Data from req: ", data)
 
 	if ok {
+		if value, present := data["export_models"]; present {
+			var valid bool
+			exportModels, valid = value.(bool)
+			if !valid {
+				logger.Sugar().Error("export_models must be a boolean")
+				rejectTrainingRequest(requestID, "export_models must be a boolean")
+				return []byte{}
+			}
+		}
 		floatCycles, ok := data["cycles"].(float64)
 
 		if ok {
 			cycles = int64(floatCycles)
+		}
+
+		if exportModels && cycles < 1 {
+			logger.Sugar().Error("Model export requires at least one training round")
+			rejectTrainingRequest(requestID, "model export requires at least one training round")
+			return []byte{}
 		}
 
 		floatLearningRate, ok := data["learning_rate"].(float64)
@@ -428,6 +451,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 
 	var results []map[string]any
 	trainingFailed := false
+	completedRounds := 0
 
 	for auth, url := range authorizedProviders {
 		if strings.ToLower(auth) == "server" {
@@ -495,6 +519,10 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 
 	if noPing.Load() {
 		logger.Sugar().Error("No ping from a client or the server. Something is wrong.")
+		if exportModels {
+			metadata["stop_reason"] = "a participant did not respond to warmup"
+			trainingFailed = true
+		}
 	}
 
 	if dp != nil && (dpStageMissing.Load() || noPing.Load()) {
@@ -626,8 +654,11 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 		metadata_accuracy = accuracy // store accuracy from metadata for results
 
 		if err != nil {
-			logger.Sugar().Error("Training round returned an error.")
+			logger.Sugar().Errorf("Training round returned an error: %v", err)
+			metadata["stop_reason"] = err.Error()
 			trainingFailed = true
+		} else {
+			completedRounds++
 		}
 
 		result := map[string]any{
@@ -661,6 +692,19 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
 	logger.Sugar().Info("Final accuracy achieved: ", finalAccuracy)
 	logger.Sugar().Info("-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-")
+
+	var models *exportedModels
+	if exportModels && !trainingFailed {
+		exportPhase := startPhase("model_export")
+		models, err = collectVFLModels(dataRequest, clients, serverAuth, serverUrl, completedRounds, exportPhase.send)
+		exportPhase.finish()
+		metadata["model_export_timing"] = exportPhase.summary()
+		if err != nil {
+			logger.Sugar().Errorf("Model export failed: %v", err)
+			metadata["stop_reason"] = "model export failed: " + err.Error()
+			trainingFailed = true
+		}
+	}
 
 	dataRequest["type"] = "vflShutdownRequest"
 
@@ -730,6 +774,7 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 	if ok {
 		reqData := v.(TrainingRequestData)
 		reqData.Metadata = metadata
+		reqData.Models = models
 		if trainingFailed {
 			reqData.Status = StatusFailed
 		} else {

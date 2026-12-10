@@ -12,6 +12,7 @@ from google.protobuf.struct_pb2 import Struct
 from dynamos.ms_init import NewConfiguration
 from dynamos.signal_flow import signal_continuation, signal_wait
 from dynamos.logger import InitLogger
+from dynamos.model_export import export_model, export_scaler
 import rabbitMQ_pb2 as rabbitTypes
 
 from google.protobuf.empty_pb2 import Empty
@@ -109,8 +110,10 @@ def optional_field(request, name):
 
 class VFLClient():
     def __init__(self, data, learning_rate=0.01, model_state=None, optimiser_state=None):
+        self.feature_names = list(data.columns)
         # The scaler is fitted on all rows, so a batch is scaled like the full set.
-        self.data = torch.tensor(StandardScaler().fit_transform(data)).float()
+        self.scaler = StandardScaler()
+        self.data = torch.tensor(self.scaler.fit_transform(data)).float()
         self.batch = self.data
         self.model = ClientModel(data.shape[1])
         if model_state is not None:
@@ -123,6 +126,7 @@ class VFLClient():
         # round's forward pass runs, so every use of the model takes the lock.
         self.lock = threading.Lock()
         self.update_thread = None
+        self.update_error = None
 
     def select_rows(self, indexes=None):
         """Uses the rows the server sampled (FedBCD), or all rows (baseline)."""
@@ -150,25 +154,21 @@ class VFLClient():
         changed since that round's forward pass.
         """
         if self.optimiser is None:
-            logger.error("Optimiser is not defined.")
+            raise RuntimeError("Optimiser is not defined.")
 
-        gradients = torch.from_numpy(gradients)
-        for step in range(steps):
-            try:
-                with self.lock:
-                    if batch is None:
-                        # The embedding of train_model is still valid for the first step.
-                        embedding, self.embedding = self.embedding, None
-                        if embedding is None:
-                            embedding = self.model(self.batch)
-                    else:
-                        embedding = self.model(batch)
-                    self.model.zero_grad()
-                    embedding.backward(gradients)
-                    self.optimiser.step()
-            except Exception as e:
-                logger.error(f"Error occurred in local step {step}: {e}")
-                return
+        gradients = torch.from_numpy(gradients.copy())
+        for _ in range(steps):
+            with self.lock:
+                if batch is None:
+                    # The embedding of train_model is still valid for the first step.
+                    embedding, self.embedding = self.embedding, None
+                    if embedding is None:
+                        embedding = self.model(self.batch)
+                else:
+                    embedding = self.model(batch)
+                self.model.zero_grad()
+                embedding.backward(gradients)
+                self.optimiser.step()
 
     def start_gradient_descent(self, gradients, steps):
         """Runs the local steps in the background, after the previous ones.
@@ -177,16 +177,37 @@ class VFLClient():
         select other rows while they run.
         """
         self.wait_for_update()
-        self.update_thread = threading.Thread(
-            target=self.gradient_descent, args=(gradients, steps, self.batch))
+        batch = self.batch
+
+        def run():
+            try:
+                self.gradient_descent(gradients, steps, batch)
+            except Exception as e:
+                logger.error(f"Background gradient update failed: {e}")
+                self.update_error = str(e)
+
+        self.update_thread = threading.Thread(target=run)
         self.update_thread.start()
 
     def wait_for_update(self):
+        """Waits for the background steps. Raises when they failed, so the next
+        reply reports the error."""
         if self.update_thread is not None:
             self.update_thread.join()
             self.update_thread = None
             # The steps changed the model after the last forward pass.
             self.embedding = None
+        error, self.update_error = self.update_error, None
+        if error is not None:
+            raise RuntimeError(f"background gradient update failed: {error}")
+
+    def export(self):
+        self.wait_for_update()
+        with self.lock:
+            model = export_model(self.model, "client_linear_v1")
+        model["feature_names"] = self.feature_names
+        model["scaler"] = export_scaler(self.scaler)
+        return model
 
 
 # # Note: Gradients sent by server are for this client only to preserve privacy
@@ -276,6 +297,7 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                 in_background = optional_field(request, "async_update")
                 in_background = in_background is not None and in_background.bool_value
 
+                data = Struct()
                 try:
                     if in_background:
                         vfl_client.start_gradient_descent(gradients, steps)
@@ -283,19 +305,27 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
                         vfl_client.wait_for_update()
                         vfl_client.gradient_descent(gradients, steps)
                 except Exception as e:
-                    logger.error(f"Unexpected error: {e}")
+                    logger.error(f"Gradient update failed: {e}")
+                    data.update({"training_error": str(e)})
 
+                ms_config.next_client.ms_comm.send_data(msComm, data, {})
+
+            elif request.type == "vflExportModelRequest":
+                data = Struct()
                 try:
-                    data = Struct()
+                    data.update({"model": vfl_client.export()})
                 except Exception as e:
-                    logger.error(f"Unexpected error: {e}")
-
+                    logger.error(f"Model export failed: {e}")
+                    data.update({"model_export_error": str(e)})
                 ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
             elif request.type == "vflShutdownRequest":
                 logger.info(
                     "Received vflShutdownRequest, shutting down service.")
-                vfl_client.wait_for_update()
+                try:
+                    vfl_client.wait_for_update()
+                except Exception as e:
+                    logger.error(f"Shutdown after a failed update: {e}")
                 # Forward so the chain replies instead of the agent waiting for its timeout
                 ms_config.next_client.ms_comm.send_data(
                     msComm, msComm.data, {})

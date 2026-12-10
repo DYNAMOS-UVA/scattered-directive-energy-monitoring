@@ -133,9 +133,9 @@ func (m fedBCDMethod) runRound(r vflRound) (vflRoundResult, error) {
 	if err != nil {
 		return result, fmt.Errorf("server aggregate: %w", err)
 	}
-	gradients := responseStrings(response, "gradients")
-	if len(gradients) != len(clientOrder) {
-		return result, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
+	gradients, err := serverGradients(response, len(clientOrder))
+	if err != nil {
+		return result, err
 	}
 
 	// The clients and the server do their local steps at the same time. Both
@@ -165,16 +165,20 @@ func (m fedBCDMethod) runRound(r vflRound) (vflRoundResult, error) {
 	}
 
 	var wg sync.WaitGroup
+	var clientErr error
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sendToClients(local, r.clients, clientOrder, clientMessages, false)
+		_, clientErr = sendToClients(local, r.clients, clientOrder, clientMessages, false)
 	}()
 	response, err = sendToServer(local, r.serverAuth, r.serverUrl, serverMessage)
 	wg.Wait()
 	local.finish()
 	if err != nil {
 		return result, fmt.Errorf("server local update: %w", err)
+	}
+	if clientErr != nil {
+		return result, fmt.Errorf("client local update: %w", clientErr)
 	}
 
 	return m.localUpdateResult(result, r, responseNumbers(response, "accuracies"),

@@ -51,10 +51,14 @@ func (baselineMethod) runRound(r vflRound) (vflRoundResult, error) {
 		return result, fmt.Errorf("server aggregate: %w", err)
 	}
 
-	result.accuracy = response.GetData().GetFields()["accuracy"].GetNumberValue()
-	gradients := responseStrings(response, "gradients")
-	if len(gradients) != len(clientOrder) {
-		return result, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), len(clientOrder))
+	accuracy, ok := response.GetData().AsMap()["accuracy"].(float64)
+	if !ok {
+		return result, fmt.Errorf("server returned no accuracy")
+	}
+	result.accuracy = accuracy
+	gradients, err := serverGradients(response, len(clientOrder))
+	if err != nil {
+		return result, err
 	}
 
 	update := startPhase("client_update")
@@ -69,7 +73,9 @@ func (baselineMethod) runRound(r vflRound) (vflRoundResult, error) {
 	if err != nil {
 		return result, err
 	}
-	sendToClients(update, r.clients, clientOrder, bodies, false)
+	if _, err := sendToClients(update, r.clients, clientOrder, bodies, false); err != nil {
+		return result, fmt.Errorf("client update: %w", err)
+	}
 
 	return result, nil
 }

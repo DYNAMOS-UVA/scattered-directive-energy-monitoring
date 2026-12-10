@@ -12,6 +12,8 @@ VFL_METHOD="${VFL_METHOD:-baseline}"
 DP_EPSILON="${DP_EPSILON:-}"
 DP_DELTA="${DP_DELTA:-}"
 DP_CLIP_NORM="${DP_CLIP_NORM:-}"
+# Set EXPORT_MODELS=true to include the trained models in the final status
+EXPORT_MODELS="${EXPORT_MODELS:-false}"
 
 PORT_FORWARD_PID=""
 
@@ -54,6 +56,11 @@ if [ -n "$DP_EPSILON" ]; then
     fi
 fi
 
+export_field=""
+if [ "$EXPORT_MODELS" = "true" ]; then
+    export_field=", \"export_models\": true"
+fi
+
 echo "Sending vflTrainModelRequest with vfl_method=${VFL_METHOD}, cycles=${CYCLES}${DP_EPSILON:+ and differential privacy (epsilon=${DP_EPSILON})}..."
 
 response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
@@ -76,7 +83,7 @@ response=$(curl -sS -X POST "${API_BASE_URL}/requestApproval" \
                 \"policy_reintroduction\": ${POLICY_REINTRODUCTION:--1},
                 \"training_backtrack\": 0,
                 \"communication_frequency\": 15,
-                \"sample_batch_size\": 256${dp_fields}
+                \"sample_batch_size\": 256${dp_fields}${export_field}
             },
             \"requestMetadata\": {}${options_json}
         }

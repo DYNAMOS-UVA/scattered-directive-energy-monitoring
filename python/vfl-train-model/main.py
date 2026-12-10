@@ -10,6 +10,7 @@ from google.protobuf.struct_pb2 import Struct
 from dynamos.ms_init import NewConfiguration
 from dynamos.signal_flow import signal_continuation, signal_wait
 from dynamos.logger import InitLogger
+from dynamos.model_export import export_model
 import rabbitMQ_pb2 as rabbitTypes
 
 from google.protobuf.empty_pb2 import Empty
@@ -127,6 +128,7 @@ class VFLServer():
         self.lock = threading.Lock()
         self.update_thread = None
         self.update_accuracies = []
+        self.update_error = None
 
     def sample_batch(self, size):
         """Picks the rows for one FedBCD round. The labels follow in aggregate_fit."""
@@ -169,35 +171,22 @@ class VFLServer():
             # TODO: update the architecture of the model
             self.update_server_model_architecture(new_nof_clients, backtrack)
 
-        try:
-            embedding_results = [
-                torch.from_numpy(embedding.copy())
-                for embedding in results
-            ]
-        except Exception as e:
-            logger.info(f"Converting the results to torch failed: {e}")
+        embedding_results = [torch.from_numpy(embedding.copy()) for embedding in results]
+        embeddings_aggregated = torch.cat(embedding_results, dim=1)
+        embedding_server = embeddings_aggregated.detach().requires_grad_()
+        # Kept for the FedBCD local steps, which do not need its gradient.
+        self.embeddings = embeddings_aggregated.detach()
+        self.optimizer.zero_grad()
+        output = self.model(embedding_server)
+        loss = self.criterion(output, self.labels)
+        loss.backward()
 
-        try:
-            embeddings_aggregated = torch.cat(embedding_results, dim=1)
-            embedding_server = embeddings_aggregated.detach().requires_grad_()
-            # Kept for the FedBCD local steps, which do not need its gradient.
-            self.embeddings = embeddings_aggregated.detach()
+        if apply_update:
+            self.optimizer.step()
             self.optimizer.zero_grad()
-            output = self.model(embedding_server)
-            loss = self.criterion(output, self.labels)
-            loss.backward()
 
-            if apply_update:
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-        except Exception as e:
-            logger.info(f"Running gradient descent failed: {e}")
-
-        try:
-            grads = embedding_server.grad.split([4]*self.nof_clients, dim=1)
-            np_gradients = [serialise_array(grad.numpy()) for grad in grads]
-        except Exception as e:
-            logger.info(f"Converting the gradients failed: {e}")
+        grads = embedding_server.grad.split([4]*self.nof_clients, dim=1)
+        np_gradients = [serialise_array(grad.numpy()) for grad in grads]
 
         if not apply_update:
             data = Struct()
@@ -242,13 +231,7 @@ class VFLServer():
         return correct / len(labels) * 100
 
     def local_updates(self, steps, embeddings=None, labels=None):
-        accuracies = []
-        try:
-            for _ in range(steps):
-                accuracies.append(self.local_update(embeddings, labels))
-        except Exception as e:
-            logger.error(f"Errored in local step {len(accuracies)}: {e}")
-        return accuracies
+        return [self.local_update(embeddings, labels) for _ in range(steps)]
 
     def start_local_updates(self, steps):
         """Runs the local steps in the background. They use this round's
@@ -257,7 +240,11 @@ class VFLServer():
         embeddings, labels = self.embeddings, self.labels
 
         def run():
-            self.update_accuracies = self.local_updates(steps, embeddings, labels)
+            try:
+                self.update_accuracies = self.local_updates(steps, embeddings, labels)
+            except Exception as e:
+                logger.error(f"Background local steps failed: {e}")
+                self.update_error = str(e)
 
         self.update_thread = threading.Thread(target=run)
         self.update_thread.start()
@@ -269,9 +256,13 @@ class VFLServer():
             self.update_thread = None
 
     def wait_for_update(self):
-        """Waits for the background steps and returns their accuracies."""
+        """Waits for the background steps and returns their accuracies. Raises
+        when they failed, so the next reply reports the error."""
         self.join_update()
         accuracies, self.update_accuracies = self.update_accuracies, []
+        error, self.update_error = self.update_error, None
+        if error is not None:
+            raise RuntimeError(f"background local steps failed: {error}")
         return accuracies
     
     def shrink_server_model(self, new_clients_no, backtrack):
@@ -353,13 +344,6 @@ def handleAggregateRequest(msComm):
     except Exception as e:
         logger.warning(f"Error when retrieving training backtrack flag: {e}")
 
-    try:
-        data = request.data["embeddings"]
-        clients_embeddings = [deserialise_array(
-            embeddings.string_value) for embeddings in data.list_value.values]
-    except Exception as e:
-        logger.error(f"Errored when deserialising client data: {e}")
-
     # TODO: Fetch model from PVC if not loaded yet
     # try:
     #     data = request.data["model_state"].string_value
@@ -369,16 +353,22 @@ def handleAggregateRequest(msComm):
     #         f"Errored when deserialising client model state: {e}")
 
     try:
+        embeddings_data = request.data["embeddings"]
+        clients_embeddings = [deserialise_array(
+            embeddings.string_value) for embeddings in embeddings_data.list_value.values]
+
         indexes = optional_field(request, "sample_batch_indexes")
         vfl_server.select_rows(
             None if indexes is None else deserialise_array(indexes.string_value))
+
+        apply_update = optional_field(request, "apply_update")
+        apply_update = True if apply_update is None else apply_update.bool_value
+
+        data = vfl_server.aggregate_fit(clients_embeddings, backtrack, apply_update)
     except Exception as e:
-        logger.error(f"Errored when selecting the sampled rows: {e}")
-
-    apply_update = optional_field(request, "apply_update")
-    apply_update = True if apply_update is None else apply_update.bool_value
-
-    data = vfl_server.aggregate_fit(clients_embeddings, backtrack, apply_update)
+        logger.error(f"Server training failed: {e}")
+        data = Struct()
+        data.update({"training_error": str(e)})
 
     ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
@@ -405,11 +395,15 @@ def handleLocalUpdateRequest(msComm, request):
     # Overlap-FedBCD: the steps of the previous round can still run in the
     # background. Their accuracies come back with this reply.
     data = Struct()
-    data.update({"previous_accuracies": vfl_server.wait_for_update()})
-    if in_background:
-        vfl_server.start_local_updates(steps)
-    else:
-        data.update({"accuracies": vfl_server.local_updates(steps)})
+    try:
+        data.update({"previous_accuracies": vfl_server.wait_for_update()})
+        if in_background:
+            vfl_server.start_local_updates(steps)
+        else:
+            data.update({"accuracies": vfl_server.local_updates(steps)})
+    except Exception as e:
+        logger.error(f"Server local update failed: {e}")
+        data.update({"training_error": str(e)})
 
     ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
@@ -461,6 +455,15 @@ def request_handler(msComm: msCommTypes.MicroserviceCommunication,
         elif request.type == "vflPingRequest":
             logger.info("Received a vflPingRequest.")
             ms_config.next_client.ms_comm.send_data(msComm, msComm.data, {})
+
+        elif request.type == "vflExportModelRequest":
+            data = Struct()
+            try:
+                data.update({"model": export_model(vfl_server.model, "server_linear_sigmoid_v1")})
+            except Exception as e:
+                logger.error(f"Model export failed: {e}")
+                data.update({"model_export_error": str(e)})
+            ms_config.next_client.ms_comm.send_data(msComm, data, {})
 
         elif request.type == "vflShutdownRequest":
             logger.info("Received a vflShutdownRequest.")

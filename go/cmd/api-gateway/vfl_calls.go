@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -49,11 +50,13 @@ func clientBodies(dataRequest map[string]any, clientOrder []string, messageType 
 
 // sendToClients sends the bodies to the clients in parallel and waits for all.
 // It returns the parsed responses by client (lower case); a client that fails
-// has no entry. With resolve, the client URL is resolved to an IP first.
-func sendToClients(phase *phaseRecorder, clients map[string]string, clientOrder []string, bodies [][]byte, resolve bool) map[string]*pb.MicroserviceCommunication {
+// has no entry, and its error is in the returned error. With resolve, the
+// client URL is resolved to an IP first.
+func sendToClients(phase *phaseRecorder, clients map[string]string, clientOrder []string, bodies [][]byte, resolve bool) (map[string]*pb.MicroserviceCommunication, error) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	responses := map[string]*pb.MicroserviceCommunication{}
+	var errs []error
 
 	for index, auth := range clientOrder {
 		url := clients[auth]
@@ -72,6 +75,9 @@ func sendToClients(phase *phaseRecorder, clients map[string]string, clientOrder 
 			response, err := sendAndParse(phase, target, agentEndpoint(url, target), body)
 			if err != nil {
 				logger.Sugar().Errorf("Error in %s with client %s: %v", phase.name, auth, err)
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("%s: %w", auth, err))
+				mu.Unlock()
 				return
 			}
 
@@ -82,7 +88,7 @@ func sendToClients(phase *phaseRecorder, clients map[string]string, clientOrder 
 	}
 
 	wg.Wait()
-	return responses
+	return responses, errors.Join(errs...)
 }
 
 // sendToServer sends one body to the server and returns the parsed response.
@@ -100,6 +106,10 @@ func sendAndParse(phase *phaseRecorder, target string, endpoint string, body []b
 	response := &pb.MicroserviceCommunication{}
 	if err := json.Unmarshal([]byte(responseData), response); err != nil {
 		return nil, fmt.Errorf("unmarshal response: %w", err)
+	}
+	// A service reports a failed training step in data.training_error.
+	if message := response.GetData().GetFields()["training_error"].GetStringValue(); message != "" {
+		return response, fmt.Errorf("training failed: %s", message)
 	}
 	return response, nil
 }
@@ -121,7 +131,8 @@ func collectEmbeddings(phase *phaseRecorder, dataRequest map[string]any, clients
 		return nil, nil, err
 	}
 
-	responses := sendToClients(phase, clients, clientOrder, bodies, true)
+	// A failed client shows as a missing embedding below.
+	responses, _ := sendToClients(phase, clients, clientOrder, bodies, true)
 
 	embeddings := []string{}
 	dpReports := map[string]dpClientReport{}
@@ -141,10 +152,10 @@ func collectEmbeddings(phase *phaseRecorder, dataRequest map[string]any, clients
 			dpReports[target] = report
 		}
 
-		embedding, ok := response.Data.AsMap()["embeddings"].(string)
-		if !ok {
+		embedding := response.GetData().GetFields()["embeddings"].GetStringValue()
+		if embedding == "" {
 			logger.Sugar().Errorf("No embeddings in the response of client %s.", target)
-			embedding = ""
+			continue
 		}
 		embeddings = append(embeddings, embedding)
 	}
@@ -153,6 +164,20 @@ func collectEmbeddings(phase *phaseRecorder, dataRequest map[string]any, clients
 		return nil, dpReports, fmt.Errorf("expected embeddings from %d clients, got %d", len(clientOrder), len(embeddings))
 	}
 	return embeddings, dpReports, nil
+}
+
+// serverGradients returns the gradients of a server response, one per client.
+func serverGradients(response *pb.MicroserviceCommunication, clients int) ([]string, error) {
+	gradients := responseStrings(response, "gradients")
+	if len(gradients) != clients {
+		return nil, fmt.Errorf("server returned %d gradients for %d clients", len(gradients), clients)
+	}
+	for _, gradient := range gradients {
+		if gradient == "" {
+			return nil, fmt.Errorf("server returned an invalid gradient")
+		}
+	}
+	return gradients, nil
 }
 
 // responseStrings returns a list field of a response as strings.

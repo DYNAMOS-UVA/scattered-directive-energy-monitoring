@@ -1,6 +1,6 @@
-# VFL methods: message protocol (baseline and FedBCD)
+# VFL methods: message protocol (baseline, FedBCD and overlap-FedBCD)
 
-Stage 0 reference for the "VFL method per request" work.
+Reference for the "VFL method per request" work.
 Sources: this branch (baseline, from `baseline-eflint-2`) and `origin/fed-bcd`.
 
 All messages go from the api-gateway to
@@ -60,7 +60,7 @@ The `type` field of the data request selects the handler.
    Keep the event-driven version for both methods.
 
 
-## Merged services (Stage 3)
+## Merged services
 
 One `vfl-train` and one `vfl-train-model` image serve both methods. A field
 that is not sent keeps the baseline behaviour:
@@ -70,6 +70,7 @@ that is not sent keeps the baseline behaviour:
 | `sample_batch_indexes`    | `vflTrainRequest`, `vflAggregateRequest`         | all rows           |
 | `communication_frequency` | `vflGradientDescentRequest`, `vflLocalUpdateRequest` | 1 step         |
 | `apply_update`            | `vflAggregateRequest`                            | `true` (baseline)  |
+| `async_update`            | `vflGradientDescentRequest`, `vflLocalUpdateRequest` | `false` (wait for the steps) |
 
 - The server does not keep the sampled rows between messages: each
   `vflAggregateRequest` selects its labels from `sample_batch_indexes`. So a
@@ -78,3 +79,26 @@ that is not sent keeps the baseline behaviour:
   `vflLocalUpdateRequest`, so that message does not send them again.
 - `sample_batch_size` must be between 1 and the number of rows. Otherwise the
   reply has an `error` field and no indexes.
+
+## Overlap-FedBCD
+
+`data.vfl_method: "overlap-fedbcd"`. The messages of a round are the same as
+FedBCD. The difference is in the `local_update` phase:
+
+- Every round except the last sends `async_update: true`. The clients and the
+  server start their Q local steps in a background thread and reply at once.
+  The next round starts while the steps run, so its embeddings and gradients
+  come from models that are up to one round old.
+- A service waits for its previous background steps before it starts new ones,
+  so the models are never more than one round old.
+- The last round sends `async_update: false`, so the job ends with all steps
+  done. Shutdown also waits for background steps.
+- Every `vflLocalUpdateRequest` reply has `previous_accuracies`: the accuracies
+  of the background steps of the previous round (empty when there were none).
+  In a background round, `accuracies` is empty.
+- Round results: `previous_round_accuracies` holds the previous round's server
+  steps. The round `accuracy` is the last of those, `-1` in round 0, and the
+  last step of the round itself in the last round.
+- The services use a lock, so a forward pass and a background step do not
+  use the model at the same time. When the number of clients changes, the
+  server waits for the background steps before it changes the model.

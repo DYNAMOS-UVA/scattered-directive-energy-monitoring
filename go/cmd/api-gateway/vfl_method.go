@@ -14,6 +14,8 @@ import (
 
 // vflRound is the input for one training round.
 type vflRound struct {
+	index             int64 // 0 for the first round
+	last              bool  // true for the last round of the run
 	dataRequest       map[string]any
 	clients           map[string]string // client auth -> url, for the clients in this round
 	serverAuth        string
@@ -57,8 +59,9 @@ type vflMethodFactory func(data map[string]any) (vflMethod, error)
 
 // vflMethods holds every method that a request can select, by name.
 var vflMethods = map[string]vflMethodFactory{
-	"baseline": newBaselineMethod,
-	"fedbcd":   newFedBCDMethod,
+	"baseline":       newBaselineMethod,
+	"fedbcd":         newFedBCDMethod,
+	"overlap-fedbcd": newOverlapFedBCDMethod,
 }
 
 // vflMethodFromRequest returns the method that a VFL data request selects in

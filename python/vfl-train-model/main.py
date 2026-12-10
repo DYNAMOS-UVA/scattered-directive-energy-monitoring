@@ -122,6 +122,12 @@ class VFLServer():
         self.labels = self.all_labels
         self.rng = np.random.default_rng()
 
+        # Overlap-FedBCD runs local steps in the background while the next
+        # round is aggregated, so every use of the model takes the lock.
+        self.lock = threading.Lock()
+        self.update_thread = None
+        self.update_accuracies = []
+
     def sample_batch(self, size):
         """Picks the rows for one FedBCD round. The labels follow in aggregate_fit."""
         total = len(self.all_labels)
@@ -146,6 +152,13 @@ class VFLServer():
         Baseline (apply_update) also does one optimiser step and returns the
         accuracy. FedBCD does its server steps later, in local_update.
         """
+        # A new client count replaces the model: background steps must finish first.
+        if len(results) != self.nof_clients:
+            self.join_update()
+        with self.lock:
+            return self._aggregate_fit(results, backtrack, apply_update)
+
+    def _aggregate_fit(self, results, backtrack, apply_update):
         global server_configuration
 
         new_nof_clients = len(results)
@@ -207,23 +220,59 @@ class VFLServer():
 
         return data
 
-    def local_update(self):
-        """One FedBCD server step on the embeddings of the last aggregate_fit.
-
-        Returns the accuracy on the batch, measured before the step.
+    def local_update(self, embeddings=None, labels=None):
+        """One FedBCD server step, by default on the embeddings of the last
+        aggregate_fit. Returns the accuracy on the batch, measured before the step.
         """
-        output = self.model(self.embeddings)
-        loss = self.criterion(output, self.labels)
+        embeddings = self.embeddings if embeddings is None else embeddings
+        labels = self.labels if labels is None else labels
 
-        self.optimizer.zero_grad()
-        loss.backward()
-        self.optimizer.step()
+        with self.lock:
+            output = self.model(embeddings)
+            loss = self.criterion(output, labels)
+
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
 
         with torch.no_grad():
             predicted = (output > 0.5).float()
-            correct = (predicted == self.labels).sum().item()
+            correct = (predicted == labels).sum().item()
 
-        return correct / len(self.labels) * 100
+        return correct / len(labels) * 100
+
+    def local_updates(self, steps, embeddings=None, labels=None):
+        accuracies = []
+        try:
+            for _ in range(steps):
+                accuracies.append(self.local_update(embeddings, labels))
+        except Exception as e:
+            logger.error(f"Errored in local step {len(accuracies)}: {e}")
+        return accuracies
+
+    def start_local_updates(self, steps):
+        """Runs the local steps in the background. They use this round's
+        embeddings and labels, also when the next round's aggregate_fit has
+        replaced them. The caller first waits for the previous steps."""
+        embeddings, labels = self.embeddings, self.labels
+
+        def run():
+            self.update_accuracies = self.local_updates(steps, embeddings, labels)
+
+        self.update_thread = threading.Thread(target=run)
+        self.update_thread.start()
+
+    def join_update(self):
+        """Waits for the background steps. Their accuracies stay for wait_for_update."""
+        if self.update_thread is not None:
+            self.update_thread.join()
+            self.update_thread = None
+
+    def wait_for_update(self):
+        """Waits for the background steps and returns their accuracies."""
+        self.join_update()
+        accuracies, self.update_accuracies = self.update_accuracies, []
+        return accuracies
     
     def shrink_server_model(self, new_clients_no, backtrack):
         """
@@ -350,16 +399,17 @@ def handleSampleBatchRequest(msComm, request):
 def handleLocalUpdateRequest(msComm, request):
     steps = optional_field(request, "communication_frequency")
     steps = 1 if steps is None else max(1, int(steps.number_value))
+    in_background = optional_field(request, "async_update")
+    in_background = in_background is not None and in_background.bool_value
 
-    accuracies = []
-    try:
-        for _ in range(steps):
-            accuracies.append(vfl_server.local_update())
-    except Exception as e:
-        logger.error(f"Errored in local step {len(accuracies)}: {e}")
-
+    # Overlap-FedBCD: the steps of the previous round can still run in the
+    # background. Their accuracies come back with this reply.
     data = Struct()
-    data.update({"accuracies": accuracies})
+    data.update({"previous_accuracies": vfl_server.wait_for_update()})
+    if in_background:
+        vfl_server.start_local_updates(steps)
+    else:
+        data.update({"accuracies": vfl_server.local_updates(steps)})
 
     ms_config.next_client.ms_comm.send_data(msComm, data, {})
 

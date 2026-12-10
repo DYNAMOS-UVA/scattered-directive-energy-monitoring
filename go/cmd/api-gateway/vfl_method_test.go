@@ -173,3 +173,63 @@ func TestFedBCDMethodPlan(t *testing.T) {
 		t.Errorf("metadata = %v", meta)
 	}
 }
+
+func TestNewOverlapFedBCDMethod(t *testing.T) {
+	method, err := newOverlapFedBCDMethod(map[string]any{"communication_frequency": 5.0, "cycles": 20.0})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := method.(fedBCDMethod)
+	if !m.overlap || m.communicationFrequency != 5 || m.name() != "overlap-fedbcd" {
+		t.Errorf("method = %+v, name %q", m, m.name())
+	}
+	if _, err := newOverlapFedBCDMethod(map[string]any{"communication_frequency": 0.0}); err == nil {
+		t.Error("want error for Q zero")
+	}
+}
+
+func TestFedBCDLocalUpdateResult(t *testing.T) {
+	sync := fedBCDMethod{communicationFrequency: 2}
+	overlap := fedBCDMethod{communicationFrequency: 2, overlap: true}
+	steps := []float64{70, 75}
+	previous := []float64{60, 65}
+	none := []float64{}
+
+	tests := []struct {
+		name         string
+		method       fedBCDMethod
+		round        vflRound
+		accuracies   []float64
+		previous     []float64
+		wantAccuracy float64
+		wantErr      bool
+	}{
+		{"sync round", sync, vflRound{index: 3}, steps, none, 75, false},
+		{"sync round without steps", sync, vflRound{index: 3}, none, none, 0, true},
+		{"first background round", overlap, vflRound{index: 0}, none, none, -1, false},
+		{"background round", overlap, vflRound{index: 4}, none, previous, 65, false},
+		{"background round without previous steps", overlap, vflRound{index: 4}, none, none, 0, true},
+		{"last round", overlap, vflRound{index: 5, last: true}, steps, previous, 75, false},
+		{"last round without steps", overlap, vflRound{index: 5, last: true}, none, previous, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tt.method.localUpdateResult(vflRoundResult{}, tt.round, tt.accuracies, tt.previous)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got accuracy %v", result.accuracy)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.accuracy != tt.wantAccuracy {
+				t.Errorf("accuracy = %v, want %v", result.accuracy, tt.wantAccuracy)
+			}
+			if _, ok := result.extra["previous_round_accuracies"]; ok != tt.method.overlap {
+				t.Errorf("previous_round_accuracies present = %v, want %v", ok, tt.method.overlap)
+			}
+		})
+	}
+}

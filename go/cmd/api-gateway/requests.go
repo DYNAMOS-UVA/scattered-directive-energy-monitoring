@@ -609,6 +609,8 @@ func runVFLTraining(dataRequest map[string]any, authorizedProviders map[string]s
 
 		logger.Sugar().Info("- Sending training request")
 		roundResult, err := method.runRound(vflRound{
+			index:             round,
+			last:              round == totalRounds-1,
 			dataRequest:       dataRequest,
 			clients:           clients,
 			serverAuth:        serverAuth,
